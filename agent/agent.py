@@ -10,7 +10,7 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s'
 )
-from agent.tools import TOOLS
+from agent.tools import TOOLS,set_current_role
 from agent.prompts import SYSTEM_PROMPT
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 from google.genai.errors import ServerError,ClientError
@@ -150,6 +150,7 @@ def normalisasi_batch_id(batch_id):
 
 
 def jalankan_agent(pertanyaan_user: str,role: str = "operator"):
+    set_current_role(role)
     try:
         function_declarations = [
             types.FunctionDeclaration(
@@ -195,7 +196,7 @@ def jalankan_agent(pertanyaan_user: str,role: str = "operator"):
         logging.info(f"[{role.upper()}]User bertanya: {pertanyaan_user}")
 
         response = panggil_gemini_aman(
-            model="gemini-3.5-flash",
+            model="gemini-3.6-flash",
             contents=chat_history,
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT + f"""
@@ -311,7 +312,7 @@ def jalankan_agent(pertanyaan_user: str,role: str = "operator"):
             chat_history.append(response.candidates[0].content)
 
             response = panggil_gemini_aman(
-                model="gemini-3.5-flash",
+                model="gemini-3.6-flash",
                 contents=chat_history + [types.Content(parts=list_hasil)],
                 config=types.GenerateContentConfig(
                     tools=tools,
@@ -359,7 +360,7 @@ def jalankan_agent_json(pertanyaan_user:str):
 
     try:
         response = panggil_gemini_aman(
-            model="gemini-3.5-flash",
+            model="gemini-3.6-flash",
             contents=f"ubah teks berikut menjadi json murni: {jawaban_teks}",
             config=types.GenerateContentConfig(
                 response_mime_type="application/json"

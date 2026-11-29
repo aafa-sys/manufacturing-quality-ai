@@ -1,6 +1,6 @@
 import psycopg2
 from datetime import date,datetime
-from config import DB_CONFIG,AGENT_DB_CONFIG
+from config import DB_CONFIG,AGENT_DB_CONFIG,AGENT_WRITER_DB_CONFIG
 from exceptions import DatabaseError
 import json
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
@@ -30,6 +30,15 @@ def get_agent_connection():
     except psycopg2.Error as e:
         logger.error(f"Agent DB connection failed: {e}")
         raise DatabaseError(f"Tidak bisa koneksi ke database: {e}")
+
+def get_writer_connection():
+    """Koneksi CRUD terbatas untuk agent (agent_writer)."""
+    try:
+        conn = psycopg2.connect(**AGENT_WRITER_DB_CONFIG)
+        return conn
+    except psycopg2.Error as e:
+        logger.error(f"Writer DB connection failed: {e}")
+        raise DatabaseError(f"Tidak bisa koneksi: {e}")
 
 def fetch_all_batches(conn,limit =97,offset=0):
     """Ambil semua data batch_production."""

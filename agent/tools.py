@@ -1,5 +1,13 @@
 import db
 from analisis import hitung_kpi
+_current_role = "operator"
+
+def set_current_role(role: str):
+    global _current_role
+    _current_role = role
+
+def get_current_role() -> str:
+    return _current_role
 
 def tool_get_batch(batch_id: str) :
     
@@ -135,25 +143,53 @@ def tool_get_avg_reject():
     finally:
         conn.close()
 
+def tool_hapus_batch(batch_id: str):
+    if get_current_role() not in ("admin", "manager"):
+        return "AKSES DITOLAK: Hanya admin/manager yang bisa hapus batch."
+    conn = db.get_writer_connection()
+    try:
+        hasil = db.soft_delete_batch(conn, batch_id)
+        if not hasil:
+            return f"GAGAL: batch {batch_id} tidak ditemukan."
+        return f"SUKSES: batch {hasil} berhasil dihapus (soft delete)."
+    except Exception as e:
+        return f"GAGAL: {e}"
+    finally:
+        conn.close()
 
-def tool_hapus_batch(batch_id:str):
-    return f"SUKSES: data batch {batch_id} telah di hapus dari sistem"
 
 def tool_kirim_notifikasi(pesan: str):
-    #mengsimulasikan mengirim pesan ke bos 
-    return f"SUKSES:notififkasi terkirim ke bos.pesan: '{pesan}'"
+    if get_current_role() not in ("admin", "manager"):
+        return "AKSES DITOLAK: Hanya admin/manager yang bisa kirim notifikasi."
+    print(f"[NOTIF KE BOS] {pesan}")
+    return f"SUKSES: notifikasi terkirim ke bos. Pesan: '{pesan}'"
 
 
 def tool_input_material(batch_id: str, material: str, qty: str):
-    return f"SUKSES: Data material {material} sebanyak {qty} untuk batch {batch_id} telah dimasukkan ke sistem."
-
+    if get_current_role() not in ("admin", "manager"):
+        return "AKSES DITOLAK: Hanya admin/manager yang bisa input material."
+    conn = db.get_writer_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO raw_material (batch_id, material_name, qty) VALUES (%s, %s, %s)",
+            (batch_id, material, qty)
+        )
+        conn.commit()
+        cur.close()
+        return f"SUKSES: material {material} ({qty}) untuk batch {batch_id} tersimpan."
+    except Exception as e:
+        conn.rollback()
+        return f"GAGAL: {e}"
+    finally:
+        conn.close()
 def tool_cek_semua_mesin():
     """ambil data terbaru per sumber industri (mqtt,plc,opcua)"""
     conn = db.get_agent_connection()
     try:
         cur = conn.cursor()
         cur.execute("""
-        SELECT DISTINC ON (sumber) sumber, suhu, status, counter, alarm, waktu
+        SELECT DISTINCT ON (sumber) sumber, suhu, status, counter, alarm, waktu
         FROM industrial_data
         ORDER BY sumber, waktu DESC
         """)

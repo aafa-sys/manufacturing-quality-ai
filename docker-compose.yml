@@ -27,6 +27,8 @@ services:
       - GEMINI_API_KEY=${GEMINI_API_KEY}
       - AGENT_DB_USER=${AGENT_DB_USER}
       - AGENT_DB_PASSWORD=${AGENT_DB_PASSWORD}
+      - AGENT_WRITER_USER=${AGENT_WRITER_USER}
+      - AGENT_WRITER_PASSWORD=${AGENT_WRITER_PASSWORD}
     depends_on:
       - db
 
@@ -74,12 +76,16 @@ services:
       - DB_PASSWORD=${DB_PASSWORD}
       - AGENT_DB_USER=${AGENT_DB_USER}
       - AGENT_DB_PASSWORD=${AGENT_DB_PASSWORD}
+      - AGENT_WRITER_USER=${AGENT_WRITER_USER}
+      - AGENT_WRITER_PASSWORD=${AGENT_WRITER_PASSWORD}
       - GEMINI_API_KEY=${GEMINI_API_KEY}
       - JWT_SECRET=${JWT_SECRET}
       - JWT_EXPIRE_HOURS=${JWT_EXPIRE_HOURS}
       - API_KEY=${API_KEY}
     depends_on:
       - db
+
+  
 
 volumes:
   postgres_data:

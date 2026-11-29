@@ -23,4 +23,13 @@ AGENT_DB_CONFIG = {
     "password": os.getenv("AGENT_DB_PASSWORD", ""),
 }
 
+
+AGENT_WRITER_DB_CONFIG = {
+    "host": os.getenv("DB_HOST", "localhost"),
+    "port": os.getenv("DB_PORT", "5432"),
+    "database": os.getenv("DB_NAME", "masystem"),
+    "user": os.getenv("AGENT_WRITER_USER", "agent_writer"),
+    "password": os.getenv("AGENT_WRITER_PASSWORD", ""),
+}
+
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
