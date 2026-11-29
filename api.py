@@ -1,6 +1,9 @@
-from fastapi import FastAPI,HTTPException,Request,Header,Depends,Query
+from fastapi import FastAPI, HTTPException, Request, Header, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+import jwt
+import bcrypt
+from datetime import datetime, timedelta
 import os
 import db
 import analisis
@@ -10,8 +13,9 @@ from typing import Literal
 import time
 import logging
 from agent.agent import jalankan_agent
+
 app = FastAPI()
-rate_limit_store = {} 
+rate_limit_store = {}
 
 origins = [
     "http://localhost:3000",
@@ -22,200 +26,243 @@ origins = [
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins,         
+    allow_origins=origins,
     allow_credentials=True,
-    allow_methods=["*"],           
-    allow_headers=["*"],          
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
+logger = logging.getLogger(__name__)
+
+
 @app.exception_handler(Exception)
-async def global_exception_handler(request:Request,exc:Exception):
+async def global_exception_handler(request: Request, exc: Exception):
     logger.error(f"Error di {request.url}: {exc}")
     return JSONResponse(
         status_code=500,
         content={
-            "error" :True,
+            "error": True,
             "message": "terjadi kesalahan server",
-            "status_code": 500
-        }
+            "status_code": 500,
+        },
     )
-def verify_api_key(x_api_key :str = Header(...)):
+
+
+def verify_api_key(x_api_key: str = Header(...)):
     expected = os.getenv("API_KEY")
-
     if x_api_key != expected:
-        raise HTTPException(401,"API key tidak valid")
-
+        raise HTTPException(401, "API key tidak valid")
     return x_api_key
 
-logger = logging.getLogger(__name__)
 
-allowed = {"PASS","FAIL","REWORK","HOLD"}
+allowed = {"PASS", "FAIL", "REWORK", "HOLD"}
+
+
+def create_token(username: str, role: str) -> str:
+    payload = {
+        "username": username,
+        "role": role,
+        "exp": datetime.utcnow() + timedelta(hours=int(os.getenv("JWT_EXPIRE_HOURS", "24"))),
+    }
+    return jwt.encode(payload, os.getenv("JWT_SECRET"), algorithm="HS256")
+
+
+def verify_jwt(authorization: str = Header(...)) -> dict:
+    try:
+        token = authorization.replace("Bearer ", "")
+        payload = jwt.decode(token, os.getenv("JWT_SECRET"), algorithms=["HS256"])
+        return payload
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(401, "Token expired")
+    except jwt.InvalidTokenError:
+        raise HTTPException(401, "Token invalid")
+
+
+# ============================================================
+# MODEL — didefinisikan di sini, SEBELUM dipakai di endpoint
+# ============================================================
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class BatchInput(BaseModel):
+    batch_no: str
+    product_code: str
+    product_name: str
+    shift: str
+    manufacturing_line: str
+    plan_qty: int
+
+
+class BatchResponse(BaseModel):
+    batch_id: str
+    batch_no: str
+    message: str
+
+
+class BatchUpdate(BaseModel):
+    actual_qty: int
+    reject_qty: int
+    qc_status: Literal["PASS", "FAIL", "REWORK", "HOLD"]
+
+
+class AgentRequest(BaseModel):
+    pertanyaan: str
+    role: str = "operator"  # deprecated — role sekarang diambil dari JWT
+
+
+# ============================================================
+# ENDPOINT
+# ============================================================
 
 @app.get("/")
 async def root():
     return {"message": "Hello World"}
 
+
+@app.post("/login")
+async def login(data: LoginRequest):
+    conn = db.get_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT password_hash, role FROM users WHERE username = %s", (data.username,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(401, "Username/password salah")
+        hash_db, role = row
+        if not bcrypt.checkpw(data.password.encode(), hash_db.encode()):
+            raise HTTPException(401, "Username/password salah")
+        token = create_token(data.username, role)
+        return {"access_token": token, "token_type": "bearer", "role": role}
+    finally:
+        conn.close()
+
+
 @app.get("/batch/{batch_id}")
 async def ambil_batch(batch_id: str):
     conn = db.get_connection()
     try:
-        data = db.fetch_batch(conn,batch_id)
+        data = db.fetch_batch(conn, batch_id)
         if not data:
-            raise HTTPException(404,"batch tidak di temukan")
-
-        
-        return {"batch_id": data[0],
-                "batch_no" : data[1],
-                "product_code": data[2],
-                "product_name": data[3],
-                "shift": data[4],
-                "manufacturing_line": data[5],
-                "plan_qty":data[6],
-                "actual_qty": data[7],
-                "reject_qty": data[8],
-                "qc_status": data[9],}
+            raise HTTPException(404, "batch tidak di temukan")
+        return {
+            "batch_id": data[0],
+            "batch_no": data[1],
+            "product_code": data[2],
+            "product_name": data[3],
+            "shift": data[4],
+            "manufacturing_line": data[5],
+            "plan_qty": data[6],
+            "actual_qty": data[7],
+            "reject_qty": data[8],
+            "qc_status": data[9],
+        }
     finally:
         conn.close()
 
+
 @app.get("/batches")
 def get_batches(shift: str = None, line: int = None):
-
     return {"shift": shift, "line": line}
 
 
-class BatchInput(BaseModel):
-    batch_no: str
-    product_code : str
-    product_name : str
-    shift : str
-    manufacturing_line : str
-    plan_qty : int
-    
-
-
-
-class BatchResponse(BaseModel):
-    batch_id : str
-    batch_no: str
-    message : str
-
-class BatchUpdate(BaseModel):
-    actual_qty : int
-    reject_qty : int
-    qc_status : Literal["PASS","FAIL","REWORK","HOLD"]
-
-
-class AgentRequest(BaseModel):
-    pertanyaan : str
-    role : str = "operator"
-
-def cek_rate_limit(ip,max_request=5,window_detik=60):
+def cek_rate_limit(ip, max_request=5, window_detik=60):
     sekarang = time.time()
-    riwayat = rate_limit_store.get(ip,[])
-    riwayat = [w for w in riwayat if sekarang - w < window_detik]  
-
+    riwayat = rate_limit_store.get(ip, [])
+    riwayat = [w for w in riwayat if sekarang - w < window_detik]
 
     if len(riwayat) >= max_request:
         return False
 
     riwayat.append(sekarang)
-    rate_limit_store[ip] = riwayat 
+    rate_limit_store[ip] = riwayat
     return True
 
 
-
 @app.get("/batches/db")
-async def get_batch_from_db(page : int= Query(1,ge=1),limit :int =Query(10,ge=1, le=100)):
+async def get_batch_from_db(page: int = Query(1, ge=1), limit: int = Query(10, ge=1, le=100)):
     conn = db.get_connection()
     try:
-
-        offset = (page-1) * limit
-
-        data= db.fetch_all_batches(conn,limit,offset)
-
+        offset = (page - 1) * limit
+        data = db.fetch_all_batches(conn, limit, offset)
         total = db.count_batch(conn)
-
-
-        return {
-            
-            "total":total,
-            "page": page,
-            "limit" : limit,
-            "batches":data }
+        return {"total": total, "page": page, "limit": limit, "batches": data}
     finally:
         conn.close()
+
 
 @app.get("/rejects/db")
 async def get_reject_from_db():
     conn = db.get_connection()
     try:
         data = db.fetch_reject_details(conn)
-        return{"total":len(data),"reject":(data)}
+        return {"total": len(data), "reject": data}
     finally:
         conn.close()
 
+
 @app.get("/problematic/db")
-async def get_problematic_from_db(threshold: int=19):
+async def get_problematic_from_db(threshold: int = 19):
     conn = db.get_connection()
     try:
-        data = db.fetch_problematic_batches(conn,threshold)
-        return{"total":len(data),"problematic":data}
+        data = db.fetch_problematic_batches(conn, threshold)
+        return {"total": len(data), "problematic": data}
     finally:
         conn.close()
+
 
 @app.get("/kpi")
 async def get_kpi_from_analisis():
     conn = db.get_connection()
     try:
         data = db.fetch_all_batches(conn)
-        kpi,_ = analisis.hitung_kpi(data)
+        kpi, _ = analisis.hitung_kpi(data)
         return kpi
     finally:
         conn.close()
 
 
-
 @app.post("/analyze")
-async def get_analyze_from_analisis(request : Request,api_key: str=Depends(verify_api_key)):
-
-    
+async def get_analyze_from_analisis(request: Request, api_key: str = Depends(verify_api_key)):
     conn = db.get_connection()
     try:
-       
         client_ip = request.client.host
         waktu_mulai = time.time()
         logger.info(f"Request dari {client_ip} - mulai")
         if not cek_rate_limit(client_ip):
             raise HTTPException(429, "Terlalu banyak request. Coba lagi nanti.")
-        
-        analisis,decision,kpi = main.jalankan_analisis(conn)
-        id_baru = db.insert_analysis_log(conn,analisis.kesimpulan,decision.status.value,kpi)
-        durasi = time.time()- waktu_mulai
+
+        analisis_result, decision, kpi = main.jalankan_analisis(conn)
+        id_baru = db.insert_analysis_log(conn, analisis_result.kesimpulan, decision.status.value, kpi)
+        durasi = time.time() - waktu_mulai
         logger.info(f"Request dari {client_ip} selesai dalam {durasi:.2f} detik")
-                
-        return {"id":id_baru,
-                "kesimpulan":analisis.kesimpulan,
-                "status": decision.status.value,
-                "kpi":kpi}
-            
+
+        return {
+            "id": id_baru,
+            "kesimpulan": analisis_result.kesimpulan,
+            "status": decision.status.value,
+            "kpi": kpi,
+        }
     except Exception as e:
-        durasi = time.time()- waktu_mulai
+        durasi = time.time() - waktu_mulai
         logger.error(f"Request dari {client_ip} - error setelah {durasi:.2f} detik: {e}")
-        return {"status":"error","message":str(e)}
+        return {"status": "error", "message": str(e)}
     finally:
         conn.close()
-        
+
 
 @app.get("/analyze")
 async def get_all_analysis_from_db():
     conn = db.get_connection()
     try:
-        data = db.fetch_all_analysis(conn)   
+        data = db.fetch_all_analysis(conn)
         if not data:
             return {"total": 0, "analyses": []}
-        
-        analyses = []                         
-        for row in data:                      
+
+        analyses = []
+        for row in data:
             analyses.append({
                 "id": row[0],
                 "kesimpulan": row[1],
@@ -223,47 +270,37 @@ async def get_all_analysis_from_db():
                 "kpi": row[3],
                 "created_at": row[4],
             })
-        
-        return {
-            "total": len(analyses),
-            "analyses": analyses
-        }
+
+        return {"total": len(analyses), "analyses": analyses}
     finally:
         conn.close()
-
-
-
-
 
 
 @app.get("/analyze/{analysis_id}")
-async def get_fetch_analyze_from_db(analysis_id : int):
+async def get_fetch_analyze_from_db(analysis_id: int):
     conn = db.get_connection()
     try:
-        data = db.fetch_analysis(conn,analysis_id)
+        data = db.fetch_analysis(conn, analysis_id)
         if not data:
-            raise HTTPException(404,"data harus ada")
-        return{
-            "id" : data[0],
-            "kesimpulan" : data[1],
-            "status" : data[2],
-            "kpi" : data[3],
-            "created_at" : data[4],
+            raise HTTPException(404, "data harus ada")
+        return {
+            "id": data[0],
+            "kesimpulan": data[1],
+            "status": data[2],
+            "kpi": data[3],
+            "created_at": data[4],
         }
     finally:
         conn.close()
 
+
 @app.post("/input-batch", response_model=BatchResponse)
-async def input_batch(data: BatchInput,api_key: str=Depends(verify_api_key)):
-    
-    
+async def input_batch(data: BatchInput, api_key: str = Depends(verify_api_key)):
     if not data.batch_no.strip():
-        raise HTTPException(status_code=400,detail="batch_no tidak boleh kosong")
-    
-    
+        raise HTTPException(status_code=400, detail="batch_no tidak boleh kosong")
+
     conn = db.get_connection()
     try:
-      
         id_baru = db.insert_batch(
             conn,
             data.batch_no,
@@ -272,100 +309,91 @@ async def input_batch(data: BatchInput,api_key: str=Depends(verify_api_key)):
             data.shift,
             data.manufacturing_line,
             data.plan_qty,
-            
         )
 
         if not id_baru:
             raise HTTPException(500, "Gagal menyimpan data ke database")
 
-
-        
-       
         return BatchResponse(
-            batch_id = id_baru,
+            batch_id=id_baru,
             batch_no=data.batch_no,
-            message=f"Data tersimpan dengan ID {id_baru}"
+            message=f"Data tersimpan dengan ID {id_baru}",
         )
     finally:
         conn.close()
+
 
 @app.get("/products/db")
 async def get_produk_from_db():
     conn = db.get_connection()
     try:
-        data= db.fetch_all_products(conn)
+        data = db.fetch_all_products(conn)
 
-                  
-        if not data :
-            return {"total" : 0,"products" : []}
-        
+        if not data:
+            return {"total": 0, "products": []}
 
         products = []
-        for row in data :
-            products.append ({
+        for row in data:
+            products.append({
                 "produk_code": row[0],
-                "produk_name":row[1],
-                "category":row[2],
+                "produk_name": row[1],
+                "category": row[2],
                 "form": row[3],
-                "strength":row[4],
-                "unit":row[5],
-                "manufacturing_line":row[6],})
+                "strength": row[4],
+                "unit": row[5],
+                "manufacturing_line": row[6],
+            })
 
-        return{
-            "total" : len(products),
-            "products" : products }
- 
+        return {"total": len(products), "products": products}
     finally:
         conn.close()
 
 
 @app.put("/batch/{batch_id}")
-async def update_batch_endpoint(batch_id: str,data:BatchUpdate,api_key: str=Depends(verify_api_key)):
+async def update_batch_endpoint(batch_id: str, data: BatchUpdate, api_key: str = Depends(verify_api_key)):
     conn = db.get_connection()
-
     try:
-        hasil = db.update_batch(conn,batch_id,data.actual_qty,data.reject_qty,data.qc_status)
+        hasil = db.update_batch(conn, batch_id, data.actual_qty, data.reject_qty, data.qc_status)
 
         if not hasil:
-            raise HTTPException(404,"batch tidak di temukan")
+            raise HTTPException(404, "batch tidak di temukan")
 
-        batch = db.fetch_batch(conn,batch_id)
+        batch = db.fetch_batch(conn, batch_id)
 
-        return{
-            "batch_id" : batch[0],
-            "batch_no" : batch[1],
+        return {
+            "batch_id": batch[0],
+            "batch_no": batch[1],
             "product_code": batch[2],
             "product_name": batch[3],
-            "shift" : batch[4],
-            "manufacturing_line" : batch[5],
-            "plan_qty" : batch[6],
+            "shift": batch[4],
+            "manufacturing_line": batch[5],
+            "plan_qty": batch[6],
             "actual_qty": batch[7],
-            "reject_qty" : batch[8],
-            "qc_status" : batch[9],
+            "reject_qty": batch[8],
+            "qc_status": batch[9],
         }
     finally:
         conn.close()
 
+
 @app.delete("/batch/{batch_id}")
-async def soft_delete_batch_from_db(batch_id : str,api_key: str=Depends(verify_api_key)):
+async def soft_delete_batch_from_db(batch_id: str, api_key: str = Depends(verify_api_key)):
     conn = db.get_connection()
     try:
-        hasil = db.soft_delete_batch(conn,batch_id)
+        hasil = db.soft_delete_batch(conn, batch_id)
         if not hasil:
-            raise HTTPException(404,"batch delete tidak di temukan")
+            raise HTTPException(404, "batch delete tidak di temukan")
 
-        return{"message" : f"batch {hasil} berhasil di hapus"}
+        return {"message": f"batch {hasil} berhasil di hapus"}
     finally:
         conn.close()
 
+
 @app.post("/agent/chat")
-async def chat_dengan_agent(data: AgentRequest,api_key:str = Depends(verify_api_key)):
-    try :
-        hasil = jalankan_agent(data.pertanyaan, role=data.role)
-        return {"hasil_request" : hasil}
+async def chat_dengan_agent(data: AgentRequest, payload: dict = Depends(verify_jwt)):
+    try:
+        hasil = jalankan_agent(data.pertanyaan, role=payload["role"])
+        return {"hasil": hasil}
     except Exception as e:
-        raise HTTPException(500,str(e))
-
-
-
-
+        logger.error(f"Error di chat_dengan_agent: {e}")
+        raise HTTPException(500, f"Agent error: {e}")

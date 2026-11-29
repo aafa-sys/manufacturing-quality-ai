@@ -1,4 +1,4 @@
- import db
+import db
 from analisis import hitung_kpi
 
 def tool_get_batch(batch_id: str) :

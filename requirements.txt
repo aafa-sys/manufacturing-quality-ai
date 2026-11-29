@@ -9,3 +9,7 @@ chromadb
 paho-mqtt
 pymodbus
 asyncua
+pyjwt
+bcrypt
+pyjwt
+bcrypt

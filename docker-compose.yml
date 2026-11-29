@@ -30,7 +30,7 @@ services:
     depends_on:
       - db
 
-  # 3. KARDUS MQTT BROKER (BARU DITAMBAHKAN)
+  # 3. KARDUS MQTT BROKER
   mqtt-broker:
     image: eclipse-mosquitto:latest
     container_name: mqtt-broker
@@ -56,6 +56,30 @@ services:
     depends_on:
       - db
       - mqtt-broker
+
+  # 5. KARDUS FASTAPI (LOGIN + CHAT + CRUD)
+  api:
+    build: .
+    container_name: manufacturing-api
+    command: uvicorn api:app --host 0.0.0.0 --port 8000
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - .:/app
+    environment:
+      - DB_HOST=db
+      - DB_PORT=5432
+      - DB_NAME=manufacturing_ai_system
+      - DB_USER=${DB_USER}
+      - DB_PASSWORD=${DB_PASSWORD}
+      - AGENT_DB_USER=${AGENT_DB_USER}
+      - AGENT_DB_PASSWORD=${AGENT_DB_PASSWORD}
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - JWT_SECRET=${JWT_SECRET}
+      - JWT_EXPIRE_HOURS=${JWT_EXPIRE_HOURS}
+      - API_KEY=${API_KEY}
+    depends_on:
+      - db
 
 volumes:
   postgres_data:
