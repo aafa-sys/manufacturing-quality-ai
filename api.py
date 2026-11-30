@@ -14,6 +14,11 @@ import time
 import logging
 from agent.agent import jalankan_agent
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+import logging
+from logger_config import setup_logger
+
+setup_logger()
+logger= logging.getLogger(__name__)
 
 app = FastAPI()
 rate_limit_store = {}
@@ -391,12 +396,15 @@ async def soft_delete_batch_from_db(batch_id: str, api_key: str = Depends(verify
     finally:
         conn.close()
 
-
 @app.post("/agent/chat")
 async def chat_dengan_agent(data: AgentRequest, payload: dict = Depends(verify_jwt)):
+    # Ganti print jadi logger.info
+    logger.info(f"User {payload['username']} bertanya: {data.pertanyaan}")
+    
     try:
         hasil = jalankan_agent(data.pertanyaan, role=payload["role"])
         return {"hasil": hasil}
     except Exception as e:
-        logger.error(f"Error di chat_dengan_agent: {e}")
+        # Ganti print jadi logger.error
+        logger.error(f"Gagal memanggil agent: {str(e)}")
         raise HTTPException(500, f"Agent error: {e}")

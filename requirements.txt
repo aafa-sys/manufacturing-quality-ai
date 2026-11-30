@@ -13,3 +13,4 @@ pyjwt
 bcrypt
 pyjwt
 bcrypt
+python-json-logger
