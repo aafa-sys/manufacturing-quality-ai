@@ -196,7 +196,7 @@ def jalankan_agent(pertanyaan_user: str,role: str = "operator"):
         logging.info(f"[{role.upper()}]User bertanya: {pertanyaan_user}")
 
         response = panggil_gemini_aman(
-            model="gemini-3.6-flash",
+            model="gemini-3.7-flash",
             contents=chat_history,
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT + f"""
@@ -312,7 +312,7 @@ def jalankan_agent(pertanyaan_user: str,role: str = "operator"):
             chat_history.append(response.candidates[0].content)
 
             response = panggil_gemini_aman(
-                model="gemini-3.6-flash",
+                model="gemini-3.7-flash",
                 contents=chat_history + [types.Content(parts=list_hasil)],
                 config=types.GenerateContentConfig(
                     tools=tools,

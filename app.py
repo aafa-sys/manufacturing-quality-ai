@@ -1,5 +1,5 @@
 import streamlit as st
-from agent.agent import jalankan_agent
+import requests
 
 # Setup halaman web
 st.set_page_config(page_title="Manufacturing AI", page_icon="🏭", layout="wide")
@@ -22,12 +22,37 @@ st.markdown("""
 # Sidebar Kiri
 with st.sidebar:
     st.title("🏭 Manufacturing AI")
-    st.success("System Online 🟢")
     st.write("---")
-    st.write("👨‍💼 **Role:** Administrator")
-    st.write("📊 **Database:** PostgreSQL")
-    st.write("🧠 **Engine:** Gemini Agent")
-    role_user = st.selectbox("Pilih Role (Simulasi):", ["operator", "manager", "admin"])
+    
+    # FITUR LOGIN JWT
+    if "token" not in st.session_state:
+        st.subheader("🔐 Login Akses")
+        username = st.text_input("Username")
+        password = st.text_input("Password", type="password")
+        
+        if st.button("Login"):
+            # Tembak API FastAPI untuk dapet Token (api:8000 adalah nama service di docker-compose)
+            res = requests.post(
+                "http://api:8000/login", 
+                json={"username": username, "password": password}
+            )
+            
+            if res.status_code == 200:
+                data = res.json()
+                st.session_state["token"] = data["access_token"]
+                st.session_state["role"] = data["role"]
+                st.success(f"Login Berhasil sebagai {data['role'].upper()}")
+                st.rerun()
+            else:
+                st.error("Username atau password salah!")
+    else:
+        st.success(f"System Online 🟢")
+        st.write(f"👨‍💼 **Role:** {st.session_state['role'].capitalize()}")
+        st.write("📊 **Database:** PostgreSQL (Docker)")
+        if st.button("Logout"):
+            del st.session_state["token"]
+            del st.session_state["role"]
+            st.rerun()
 
 # Judul Utama
 st.title("AI Asisten Produksi")
@@ -37,27 +62,47 @@ st.write("Tanyakan apa saja seputar data batch, QC, atau produksi pabrik.")
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
-for message in st.session_state.messages:
-    with st.chat_message(message["role"]):
-        st.markdown(message["content"])
+# Cek apakah user udah login
+if "token" not in st.session_state:
+    st.warning("⚠️ Silakan login terlebih dahulu di sidebar kiri untuk mulai menggunakan AI.")
+else:
+    # Tampilkan Riwayat Chat
+    for message in st.session_state.messages:
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
 
-# Kotak Input Chat di Bawah
-if prompt := st.chat_input("Contoh: cek batch BT26G001 dong"):
-    # 1. Tampilkan pesan user
-    st.session_state.messages.append({"role": "user", "content": prompt})
-    with st.chat_message("user"):
-        st.markdown(prompt)
+    # Kotak Input Chat di Bawah
+    if prompt := st.chat_input("Contoh: cek batch BT26G001 dong"):
+        # 1. Tampilkan pesan user
+        st.session_state.messages.append({"role": "user", "content": prompt})
+        with st.chat_message("user"):
+            st.markdown(prompt)
 
-    # 2. Panggil Agent lu!
-    with st.chat_message("assistant"):
-        with st.spinner("Menganalisis database..."):
-            try:
-                # Ini fungsi dari agent.py
-                jawaban = jalankan_agent(prompt, role=role_user)
-                st.markdown(jawaban)
-            except Exception as e:
-                st.error(f"Error: {e}")
-                jawaban = "Terjadi kesalahan sistem."
-    
-    # 3. Simpan jawaban agent ke riwayat
-    st.session_state.messages.append({"role": "assistant", "content": jawaban})
+        # 2. Tembak API FastAPI bawa Token JWT
+        with st.chat_message("assistant"):
+            with st.spinner("Menganalisis database..."):
+                try:
+                    headers = {"Authorization": f"Bearer {st.session_state['token']}"}
+                    
+                    # Perhatikan: Kita nembak ke api:8000, bukan panggil jalankan_agent langsung
+                    res = requests.post(
+                        "http://api:8000/agent/chat",
+                        json={"pertanyaan": prompt},
+                        headers=headers
+                    )
+                    
+                    if res.status_code == 200:
+                        jawaban = res.json()["hasil"]
+                        st.markdown(jawaban)
+                    elif res.status_code == 401:
+                        st.error("Sesi login habis. Silakan login ulang.")
+                    else:
+                        st.error(f"API Error: {res.text}")
+                        jawaban = "Terjadi kesalahan sistem."
+                        
+                except Exception as e:
+                    st.error(f"Gagal terhubung ke API: {e}")
+                    jawaban = "Koneksi ke backend terputus."
+        
+        # 3. Simpan jawaban agent ke riwayat
+        st.session_state.messages.append({"role": "assistant", "content": jawaban})

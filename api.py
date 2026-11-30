@@ -13,9 +13,11 @@ from typing import Literal
 import time
 import logging
 from agent.agent import jalankan_agent
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
 app = FastAPI()
 rate_limit_store = {}
+security = HTTPBearer()
 
 origins = [
     "http://localhost:3000",
@@ -67,16 +69,17 @@ def create_token(username: str, role: str) -> str:
     return jwt.encode(payload, os.getenv("JWT_SECRET"), algorithm="HS256")
 
 
-def verify_jwt(authorization: str = Header(...)) -> dict:
+def verify_jwt(credentials: HTTPAuthorizationCredentials = Depends(security)) -> dict:
     try:
-        token = authorization.replace("Bearer ", "")
-        payload = jwt.decode(token, os.getenv("JWT_SECRET"), algorithms=["HS256"])
+        token = credentials.credentials # Ambil token langsung dari gembok
+        payload = jwt.decode(
+            token, os.getenv("JWT_SECRET"), algorithms=["HS256"]
+        )
         return payload
     except jwt.ExpiredSignatureError:
         raise HTTPException(401, "Token expired")
     except jwt.InvalidTokenError:
         raise HTTPException(401, "Token invalid")
-
 
 # ============================================================
 # MODEL — didefinisikan di sini, SEBELUM dipakai di endpoint
