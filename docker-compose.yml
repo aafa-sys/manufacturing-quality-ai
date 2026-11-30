@@ -11,6 +11,8 @@ services:
       - "127.0.0.1:5433:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    networks:
+      - backend_net
 
   # 2. KARDUS APLIKASI AI (Streamlit)
   app:
@@ -31,6 +33,8 @@ services:
       - AGENT_WRITER_PASSWORD=${AGENT_WRITER_PASSWORD}
     depends_on:
       - db
+    networks:
+      - frontend_net
 
   # 3. KARDUS MQTT BROKER
   mqtt-broker:
@@ -38,6 +42,8 @@ services:
     container_name: mqtt-broker
     ports:
       - "127.0.0.1:1883:1883"
+    networks:
+      - backend_net
 
   # 4. KARDUS GATEWAY (IOT)
   gateway:
@@ -58,6 +64,8 @@ services:
     depends_on:
       - db
       - mqtt-broker
+    networks:
+      - backend_net
 
   # 5. KARDUS FASTAPI (LOGIN + CHAT + CRUD)
   api:
@@ -84,8 +92,15 @@ services:
       - API_KEY=${API_KEY}
     depends_on:
       - db
-
-  
+    networks:
+      - frontend_net
+      - backend_net
 
 volumes:
   postgres_data:
+
+networks:
+  frontend_net:
+    driver: bridge
+  backend_net:
+    driver: bridge
