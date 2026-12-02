@@ -45,29 +45,7 @@ services:
     networks:
       - backend_net
 
-  # 4. KARDUS GATEWAY (IOT)
-  gateway:
-    build: .
-    container_name: manufacturing-gateway
-    command: python gateway.py
-    volumes:
-      - .:/app
-    environment:
-      - DB_HOST=db
-      - DB_PORT=5432
-      - DB_NAME=manufacturing_ai_system
-      - DB_USER=${DB_USER}
-      - DB_PASSWORD=${DB_PASSWORD}
-      - MQTT_HOST=mqtt-broker
-      - AGENT_DB_USER=${AGENT_DB_USER}
-      - AGENT_DB_PASSWORD=${AGENT_DB_PASSWORD}
-    depends_on:
-      - db
-      - mqtt-broker
-    networks:
-      - backend_net
-
-  # 5. KARDUS FASTAPI (LOGIN + CHAT + CRUD)
+  # 4. KARDUS FASTAPI
   api:
     build: .
     container_name: manufacturing-api
@@ -94,6 +72,67 @@ services:
       - db
     networks:
       - frontend_net
+      - backend_net
+
+  # 5. GATEWAY MQTT
+  gateway-mqtt:
+    build: .
+    container_name: gateway-mqtt
+    command: python gateways/mqtt_worker.py
+    volumes:
+      - .:/app
+    environment:
+      - DB_HOST=db
+      - DB_PORT=5432
+      - DB_NAME=manufacturing_ai_system
+      - DB_USER=${DB_USER}
+      - DB_PASSWORD=${DB_PASSWORD}
+      - MQTT_HOST=mqtt-broker
+      - PYTHONUNBUFFERED=1
+    depends_on:
+      - db
+      - mqtt-broker
+    networks:
+      - backend_net
+
+  # 6. GATEWAY PLC
+  gateway-plc:
+    build: .
+    container_name: gateway-plc
+    command: python gateways/plc_worker.py
+    volumes:
+      - .:/app
+    environment:
+      - DB_HOST=db
+      - DB_PORT=5432
+      - DB_NAME=manufacturing_ai_system
+      - DB_USER=${DB_USER}
+      - DB_PASSWORD=${DB_PASSWORD}
+      - PLC_HOST=192.168.65.254
+      - PYTHONUNBUFFERED=1
+    depends_on:
+      - db
+    networks:
+      - backend_net
+
+  # 7. GATEWAY OPC UA
+  gateway-opcua:
+    build: .
+    container_name: gateway-opcua
+    command: python gateways/opcua_worker.py
+    volumes:
+      - .:/app
+    environment:
+      - DB_HOST=db
+      - DB_PORT=5432
+      - DB_NAME=manufacturing_ai_system
+      - DB_USER=${DB_USER}
+      - DB_PASSWORD=${DB_PASSWORD}
+      - OPCUA_HOST=host.docker.internal
+      - PYTHONUNBUFFERED=1
+    depends_on:
+      - db
+    networks:
       - backend_net
 
 volumes:
