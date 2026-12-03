@@ -1,28 +1,33 @@
 from fastapi import FastAPI, HTTPException, Request, Header, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from pydantic import BaseModel
+from typing import Literal
+from datetime import datetime, timedelta, timezone
+
+import os
+import time
+import logging
+
 import jwt
 import bcrypt
-from datetime import datetime, timedelta
-import os
+
 import db
 import analisis
 import main
-from pydantic import BaseModel
-from typing import Literal
-import time
-import logging
 from agent.agent import jalankan_agent
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-import logging
 from logger_config import setup_logger
 
 setup_logger()
-logger= logging.getLogger(__name__)
+logger = logging.getLogger(__name__)
 
-app = FastAPI()
-rate_limit_store = {}
+app = FastAPI(title="Manufacturing AI API")
 security = HTTPBearer()
+
+# [DAY 343] store dipisah: /analyze dan /login tidak saling mengunci
+rate_limit_store = {}
+login_rate_limit_store = {}
 
 origins = [
     "http://localhost:3000",
@@ -38,8 +43,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-logger = logging.getLogger(__name__)
 
 
 @app.exception_handler(Exception)
@@ -62,29 +65,44 @@ def verify_api_key(x_api_key: str = Header(...)):
     return x_api_key
 
 
-allowed = {"PASS", "FAIL", "REWORK", "HOLD"}
-
-
 def create_token(username: str, role: str) -> str:
     payload = {
         "username": username,
         "role": role,
-        "exp": datetime.utcnow() + timedelta(hours=int(os.getenv("JWT_EXPIRE_HOURS", "24"))),
+        # [DAY 343] timezone-aware; datetime.utcnow() deprecated di Python 3.12+
+        "exp": datetime.now(timezone.utc)
+        + timedelta(hours=int(os.getenv("JWT_EXPIRE_HOURS", "24"))),
     }
     return jwt.encode(payload, os.getenv("JWT_SECRET"), algorithm="HS256")
 
 
 def verify_jwt(credentials: HTTPAuthorizationCredentials = Depends(security)) -> dict:
     try:
-        token = credentials.credentials # Ambil token langsung dari gembok
-        payload = jwt.decode(
-            token, os.getenv("JWT_SECRET"), algorithms=["HS256"]
-        )
+        token = credentials.credentials  # Ambil token langsung dari gembok
+        payload = jwt.decode(token, os.getenv("JWT_SECRET"), algorithms=["HS256"])
         return payload
     except jwt.ExpiredSignatureError:
         raise HTTPException(401, "Token expired")
     except jwt.InvalidTokenError:
         raise HTTPException(401, "Token invalid")
+
+
+# [DAY 343] store bisa dipilih -> /analyze dan /login punya kuota terpisah
+def cek_rate_limit(key, max_request=5, window_detik=60, store=None):
+    if store is None:
+        store = rate_limit_store
+    sekarang = time.time()
+    riwayat = store.get(key, [])
+    riwayat = [w for w in riwayat if sekarang - w < window_detik]
+
+    if len(riwayat) >= max_request:
+        store[key] = riwayat
+        return False
+
+    riwayat.append(sekarang)
+    store[key] = riwayat
+    return True
+
 
 # ============================================================
 # MODEL — didefinisikan di sini, SEBELUM dipakai di endpoint
@@ -130,12 +148,41 @@ async def root():
     return {"message": "Hello World"}
 
 
+# [DAY 343] WAJIB: readiness probe yang dipakai healthcheck docker-compose.
+# Tanpa auth (probe internal container).
+@app.get("/health")
+def health():
+    try:
+        conn = db.get_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT 1")
+            cur.fetchone()
+            cur.close()
+        finally:
+            conn.close()
+        return {"status": "ok", "database": "ok"}
+    except Exception as e:
+        logger.error(f"Healthcheck gagal: {e}")
+        raise HTTPException(status_code=503, detail="database belum siap")
+
+
 @app.post("/login")
-async def login(data: LoginRequest):
+async def login(data: LoginRequest, request: Request):
+    # [DAY 343] proteksi brute force: maksimal 10 percobaan / menit / IP
+    client_ip = request.client.host
+    if not cek_rate_limit(
+        client_ip, max_request=10, window_detik=60, store=login_rate_limit_store
+    ):
+        logger.warning(f"Login rate limit kena dari {client_ip}")
+        raise HTTPException(429, "Terlalu banyak percobaan login. Coba lagi 1 menit.")
+
     conn = db.get_connection()
     try:
         cur = conn.cursor()
-        cur.execute("SELECT password_hash, role FROM users WHERE username = %s", (data.username,))
+        cur.execute(
+            "SELECT password_hash, role FROM users WHERE username = %s", (data.username,)
+        )
         row = cur.fetchone()
         if not row:
             raise HTTPException(401, "Username/password salah")
@@ -143,6 +190,7 @@ async def login(data: LoginRequest):
         if not bcrypt.checkpw(data.password.encode(), hash_db.encode()):
             raise HTTPException(401, "Username/password salah")
         token = create_token(data.username, role)
+        logger.info(f"Login sukses: {data.username} ({role}) dari {client_ip}")
         return {"access_token": token, "token_type": "bearer", "role": role}
     finally:
         conn.close()
@@ -174,19 +222,6 @@ async def ambil_batch(batch_id: str):
 @app.get("/batches")
 def get_batches(shift: str = None, line: int = None):
     return {"shift": shift, "line": line}
-
-
-def cek_rate_limit(ip, max_request=5, window_detik=60):
-    sekarang = time.time()
-    riwayat = rate_limit_store.get(ip, [])
-    riwayat = [w for w in riwayat if sekarang - w < window_detik]
-
-    if len(riwayat) >= max_request:
-        return False
-
-    riwayat.append(sekarang)
-    rate_limit_store[ip] = riwayat
-    return True
 
 
 @app.get("/batches/db")
@@ -234,16 +269,23 @@ async def get_kpi_from_analisis():
 
 @app.post("/analyze")
 async def get_analyze_from_analisis(request: Request, api_key: str = Depends(verify_api_key)):
+    # [DAY 343] deklarasi di LUAR try -> aman dipakai di blok except
+    client_ip = request.client.host
+    waktu_mulai = time.time()
+
+    # [DAY 343] rate limit di luar try -> HTTPException(429) tidak ikut tertelan
+    if not cek_rate_limit(client_ip):
+        logger.warning(f"Rate limit kena dari {client_ip}")
+        raise HTTPException(429, "Terlalu banyak request. Coba lagi nanti.")
+
     conn = db.get_connection()
     try:
-        client_ip = request.client.host
-        waktu_mulai = time.time()
         logger.info(f"Request dari {client_ip} - mulai")
-        if not cek_rate_limit(client_ip):
-            raise HTTPException(429, "Terlalu banyak request. Coba lagi nanti.")
 
         analisis_result, decision, kpi = main.jalankan_analisis(conn)
-        id_baru = db.insert_analysis_log(conn, analisis_result.kesimpulan, decision.status.value, kpi)
+        id_baru = db.insert_analysis_log(
+            conn, analisis_result.kesimpulan, decision.status.value, kpi
+        )
         durasi = time.time() - waktu_mulai
         logger.info(f"Request dari {client_ip} selesai dalam {durasi:.2f} detik")
 
@@ -253,6 +295,8 @@ async def get_analyze_from_analisis(request: Request, api_key: str = Depends(ver
             "status": decision.status.value,
             "kpi": kpi,
         }
+    except HTTPException:
+        raise
     except Exception as e:
         durasi = time.time() - waktu_mulai
         logger.error(f"Request dari {client_ip} - error setelah {durasi:.2f} detik: {e}")
@@ -396,15 +440,22 @@ async def soft_delete_batch_from_db(batch_id: str, api_key: str = Depends(verify
     finally:
         conn.close()
 
+
+# [DAY 343] dibuat sync (def) supaya FastAPI menjalankannya di threadpool.
+# Sebelumnya async def memanggil jalankan_agent() yang blocking -> event loop
+# seluruh API ikut tertahan selama agent bekerja.
 @app.post("/agent/chat")
-async def chat_dengan_agent(data: AgentRequest, payload: dict = Depends(verify_jwt)):
-    # Ganti print jadi logger.info
+def chat_dengan_agent(data: AgentRequest, payload: dict = Depends(verify_jwt)):
     logger.info(f"User {payload['username']} bertanya: {data.pertanyaan}")
-    
+
     try:
-        hasil = jalankan_agent(data.pertanyaan, role=payload["role"])
+        # [DAY 343] username diteruskan -> audit log & session jadi per-user
+        hasil = jalankan_agent(
+            data.pertanyaan,
+            role=payload.get("role", "operator"),
+            username=payload.get("username", "unknown"),
+        )
         return {"hasil": hasil}
     except Exception as e:
-        # Ganti print jadi logger.error
         logger.error(f"Gagal memanggil agent: {str(e)}")
         raise HTTPException(500, f"Agent error: {e}")
