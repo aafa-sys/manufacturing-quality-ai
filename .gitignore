@@ -14,3 +14,4 @@ manufactur/
 backup_pabrik.sql
 backup_pabrik_plain.sql
 !.env.example
+agent_audit.log

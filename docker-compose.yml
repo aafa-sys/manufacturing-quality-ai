@@ -1,8 +1,21 @@
+# ============================================================
+# DAY 343 — HARDENING
+# Perubahan inti:
+#   - healthcheck + restart policy (resilient cold start)
+#   - gateway pakai agent_writer (least privilege), bukan postgres
+#   - app tidak lagi memegang kredensial DB/Gemini (zero trust tuntas)
+#   - PLC host stabil via host.docker.internal
+# Arsitektur & network isolation (Day 339) TIDAK diubah.
+# ============================================================
+
 services:
-  # 1. KARDUS DATABASE
+  # ------------------------------------------------------------
+  # 1. DATABASE (backend)
+  # ------------------------------------------------------------
   db:
     image: postgres:15-alpine
     container_name: manufacturing-db
+    restart: unless-stopped
     environment:
       POSTGRES_USER: ${DB_USER}
       POSTGRES_PASSWORD: ${DB_PASSWORD}
@@ -13,42 +26,63 @@ services:
       - postgres_data:/var/lib/postgresql/data
     networks:
       - backend_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d manufacturing_ai_system"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
 
-  # 2. KARDUS APLIKASI AI (Streamlit)
+  # ------------------------------------------------------------
+  # 2. STREAMLIT (frontend) — TIDAK lagi pegang kredensial DB/AI
+  #    app.py hanya memanggil http://api:8000 (terverifikasi)
+  # ------------------------------------------------------------
   app:
     build: .
     container_name: manufacturing-app
+    restart: unless-stopped
     ports:
       - "127.0.0.1:8501:8501"
     environment:
-      - DB_HOST=db
-      - DB_PORT=5432
-      - DB_USER=${DB_USER}
-      - DB_PASSWORD=${DB_PASSWORD}
-      - DB_NAME=manufacturing_ai_system
-      - GEMINI_API_KEY=${GEMINI_API_KEY}
-      - AGENT_DB_USER=${AGENT_DB_USER}
-      - AGENT_DB_PASSWORD=${AGENT_DB_PASSWORD}
-      - AGENT_WRITER_USER=${AGENT_WRITER_USER}
-      - AGENT_WRITER_PASSWORD=${AGENT_WRITER_PASSWORD}
+      - API_BASE_URL=http://api:8000
+      - PYTHONUNBUFFERED=1
     depends_on:
-      - db
+      api:
+        condition: service_healthy
     networks:
       - frontend_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
 
-  # 3. KARDUS MQTT BROKER
+  # ------------------------------------------------------------
+  # 3. MQTT BROKER (backend)
+  # ------------------------------------------------------------
   mqtt-broker:
     image: eclipse-mosquitto:latest
     container_name: mqtt-broker
+    restart: unless-stopped
     ports:
       - "127.0.0.1:1883:1883"
     networks:
       - backend_net
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_pub -h 127.0.0.1 -t 'health/ping' -m ok || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
 
-  # 4. KARDUS FASTAPI
+  # ------------------------------------------------------------
+  # 4. FASTAPI (jembatan frontend & backend)
+  # ------------------------------------------------------------
   api:
     build: .
     container_name: manufacturing-api
+    restart: unless-stopped
     command: uvicorn api:app --host 0.0.0.0 --port 8000
     ports:
       - "127.0.0.1:8000:8000"
@@ -68,16 +102,27 @@ services:
       - JWT_SECRET=${JWT_SECRET}
       - JWT_EXPIRE_HOURS=${JWT_EXPIRE_HOURS}
       - API_KEY=${API_KEY}
+      - PYTHONUNBUFFERED=1
     depends_on:
-      - db
+      db:
+        condition: service_healthy
     networks:
       - frontend_net
       - backend_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
 
-  # 5. GATEWAY MQTT
+  # ------------------------------------------------------------
+  # 5. GATEWAY MQTT — pakai agent_writer (least privilege)
+  # ------------------------------------------------------------
   gateway-mqtt:
     build: .
     container_name: gateway-mqtt
+    restart: unless-stopped
     command: python gateways/mqtt_worker.py
     volumes:
       - .:/app
@@ -85,20 +130,25 @@ services:
       - DB_HOST=db
       - DB_PORT=5432
       - DB_NAME=manufacturing_ai_system
-      - DB_USER=${DB_USER}
-      - DB_PASSWORD=${DB_PASSWORD}
+      - DB_USER=${AGENT_WRITER_USER}
+      - DB_PASSWORD=${AGENT_WRITER_PASSWORD}
       - MQTT_HOST=mqtt-broker
       - PYTHONUNBUFFERED=1
     depends_on:
-      - db
-      - mqtt-broker
+      db:
+        condition: service_healthy
+      mqtt-broker:
+        condition: service_healthy
     networks:
       - backend_net
 
+  # ------------------------------------------------------------
   # 6. GATEWAY PLC
+  # ------------------------------------------------------------
   gateway-plc:
     build: .
     container_name: gateway-plc
+    restart: unless-stopped
     command: python gateways/plc_worker.py
     volumes:
       - .:/app
@@ -106,19 +156,25 @@ services:
       - DB_HOST=db
       - DB_PORT=5432
       - DB_NAME=manufacturing_ai_system
-      - DB_USER=${DB_USER}
-      - DB_PASSWORD=${DB_PASSWORD}
-      - PLC_HOST=192.168.65.254
+      - DB_USER=${AGENT_WRITER_USER}
+      - DB_PASSWORD=${AGENT_WRITER_PASSWORD}
+      - PLC_HOST=${PLC_HOST:-host.docker.internal}
       - PYTHONUNBUFFERED=1
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
-      - db
+      db:
+        condition: service_healthy
     networks:
       - backend_net
 
+  # ------------------------------------------------------------
   # 7. GATEWAY OPC UA
+  # ------------------------------------------------------------
   gateway-opcua:
     build: .
     container_name: gateway-opcua
+    restart: unless-stopped
     command: python gateways/opcua_worker.py
     volumes:
       - .:/app
@@ -126,12 +182,15 @@ services:
       - DB_HOST=db
       - DB_PORT=5432
       - DB_NAME=manufacturing_ai_system
-      - DB_USER=${DB_USER}
-      - DB_PASSWORD=${DB_PASSWORD}
+      - DB_USER=${AGENT_WRITER_USER}
+      - DB_PASSWORD=${AGENT_WRITER_PASSWORD}
       - OPCUA_HOST=host.docker.internal
       - PYTHONUNBUFFERED=1
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
-      - db
+      db:
+        condition: service_healthy
     networks:
       - backend_net
 
