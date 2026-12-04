@@ -86,8 +86,15 @@ def verify_jwt(credentials: HTTPAuthorizationCredentials = Depends(security)) ->
     except jwt.InvalidTokenError:
         raise HTTPException(401, "Token invalid")
 
+def require_roles(*roles):
+    def _checker(payload: dict = Depends(verify_jwt)):
+        role = (payload.get("role") or "").strip().lower()
+        if role not in roles:
+            raise HTTPException(403, "Akses ditolak untuk role ini")
+        return payload
+    return _checker
 
-# [DAY 343] store bisa dipilih -> /analyze dan /login punya kuota terpisah
+
 def cek_rate_limit(key, max_request=5, window_detik=60, store=None):
     if store is None:
         store = rate_limit_store
@@ -197,7 +204,7 @@ async def login(data: LoginRequest, request: Request):
 
 
 @app.get("/batch/{batch_id}")
-async def ambil_batch(batch_id: str):
+async def ambil_batch(batch_id: str, payload: dict = Depends(require_roles("operator", "manager", "admin"))):
     conn = db.get_connection()
     try:
         data = db.fetch_batch(conn, batch_id)
@@ -220,12 +227,12 @@ async def ambil_batch(batch_id: str):
 
 
 @app.get("/batches")
-def get_batches(shift: str = None, line: int = None):
+def get_batches(shift: str = None, line: int = None, payload: dict = Depends(require_roles("manager", "admin"))):
     return {"shift": shift, "line": line}
 
 
 @app.get("/batches/db")
-async def get_batch_from_db(page: int = Query(1, ge=1), limit: int = Query(10, ge=1, le=100)):
+async def get_batch_from_db(page: int = Query(1, ge=1), limit: int = Query(10, ge=1, le=100), payload: dict = Depends(require_roles("manager", "admin"))):
     conn = db.get_connection()
     try:
         offset = (page - 1) * limit
@@ -237,7 +244,7 @@ async def get_batch_from_db(page: int = Query(1, ge=1), limit: int = Query(10, g
 
 
 @app.get("/rejects/db")
-async def get_reject_from_db():
+async def get_reject_from_db(payload: dict = Depends(require_roles("manager", "admin"))):
     conn = db.get_connection()
     try:
         data = db.fetch_reject_details(conn)
@@ -247,7 +254,7 @@ async def get_reject_from_db():
 
 
 @app.get("/problematic/db")
-async def get_problematic_from_db(threshold: int = 19):
+async def get_problematic_from_db(threshold: int = 19, payload: dict = Depends(require_roles("manager", "admin"))):
     conn = db.get_connection()
     try:
         data = db.fetch_problematic_batches(conn, threshold)
@@ -257,7 +264,7 @@ async def get_problematic_from_db(threshold: int = 19):
 
 
 @app.get("/kpi")
-async def get_kpi_from_analisis():
+async def get_kpi_from_analisis(payload: dict = Depends(require_roles("manager", "admin"))):
     conn = db.get_connection()
     try:
         data = db.fetch_all_batches(conn)
@@ -306,7 +313,7 @@ async def get_analyze_from_analisis(request: Request, api_key: str = Depends(ver
 
 
 @app.get("/analyze")
-async def get_all_analysis_from_db():
+async def get_all_analysis_from_db(payload: dict = Depends(require_roles("manager", "admin"))):
     conn = db.get_connection()
     try:
         data = db.fetch_all_analysis(conn)
@@ -329,7 +336,7 @@ async def get_all_analysis_from_db():
 
 
 @app.get("/analyze/{analysis_id}")
-async def get_fetch_analyze_from_db(analysis_id: int):
+async def get_fetch_analyze_from_db(analysis_id: int, payload: dict = Depends(require_roles("manager", "admin"))):
     conn = db.get_connection()
     try:
         data = db.fetch_analysis(conn, analysis_id)
@@ -376,7 +383,8 @@ async def input_batch(data: BatchInput, api_key: str = Depends(verify_api_key)):
 
 
 @app.get("/products/db")
-async def get_produk_from_db():
+async def get_produk_from_db(payload: dict = Depends(require_roles("operator", "manager", "admin"))):
+
     conn = db.get_connection()
     try:
         data = db.fetch_all_products(conn)
