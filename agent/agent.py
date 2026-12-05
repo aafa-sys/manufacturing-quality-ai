@@ -19,13 +19,6 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 
-# ============================================================
-# [DAY 343] AUDIT LOGGER KHUSUS
-# Sebelumnya: logging.basicConfig(...) di sini TIDAK berefek, karena
-# main.py sudah memanggil setup_logger() lebih dulu saat api.py import.
-# Akibatnya agent_audit.log tidak pernah ditulis (stale sejak 22 Nov)
-# sehingga audit trail kosong. Sekarang: logger terpisah + JSON + rotasi.
-# ============================================================
 audit = logging.getLogger("agent_audit")
 
 
@@ -74,8 +67,7 @@ class ApiUnexpectedError(ApiError):
 
 # ============================================================
 # KONFIGURASI
-# ============================================================
-# [DAY 343] model dari env GEMINI_MODEL, bukan hardcoded (dulu 3.7 vs 3.6 tidak konsisten)
+
 MODEL = os.getenv("GEMINI_MODEL", "gemini-3.7-flash")
 
 ALLOWED_TOOLS = [
@@ -91,9 +83,6 @@ ALLOWED_TOOLS = [
     "tool_cek_suhu_tertinggi",
 ]
 
-# [DAY 343] FAIL-CLOSED: role tidak dikenal = tidak dapat tool apa pun.
-# Sebelumnya role tak dikenal otomatis dapat akses penuh level manager
-# (dan __main__ memakai "operator " dengan spasi -> ikut fail-open).
 _TOOLS_OPERATOR = {"tool_input_material", "tool_send_notification"}
 _TOOLS_MANAGER = set(ALLOWED_TOOLS)
 _TOOLS_ADMIN = set(ALLOWED_TOOLS) | {"tool_hapus_batch"}
@@ -171,8 +160,7 @@ def _pangkas_history(history: list) -> None:
     retry=retry_if_exception_type(ServerError),
     stop=stop_after_attempt(5),
     wait=wait_exponential(multiplier=1, min=2, max=10),
-    reraise=True,  # [DAY 343] WAJIB: tanpa ini tenacity melempar RetryError,
-    #               bukan ServerError, sehingga pesan error jadi menyesatkan.
+    reraise=True,  
 )
 def _panggil_gemini_internal(model, contents, config):
     """Hanya handle transient error (ServerError/503) dengan retry."""
@@ -292,9 +280,6 @@ def _setujui_pending(session: dict, username: str, role: str) -> str:
         audit.warning(f"user={username} role={role} action=hitl_expired tool={pending['tool']}")
         return "Konfirmasi sudah kedaluwarsa. Silakan ulangi permintaan dari awal."
 
-    # [DAY 343] PAGAR BAJA KEDUA: cek ulang izin role SAAT EKSEKUSI.
-    # Sebelumnya operator bisa membalas "YA" untuk menghapus data yang
-    # diantrikan admin (privilege escalation).
     if pending["tool"] not in _izin_untuk_role(role):
         audit.warning(f"user={username} role={role} action=hitl_denied tool={pending['tool']}")
         return "AKSES DITOLAK: role kamu tidak diizinkan menjalankan tindakan ini."
@@ -513,9 +498,6 @@ def _jalankan_agent_internal(pertanyaan_user: str, role: str, username: str):
 
             jumlah_loop += 1
 
-            # [DAY 343] SIMPAN model turn + function response PERMANEN ke history.
-            # Versi lama hanya mengirim list_hasil sebagai list sementara,
-            # sehingga di loop ke-2 Gemini melihat function_call tanpa response.
             if response.candidates and response.candidates[0].content:
                 history.append(response.candidates[0].content)
             history.append(types.Content(role="user", parts=list_hasil))
@@ -545,7 +527,7 @@ def _jalankan_agent_internal(pertanyaan_user: str, role: str, username: str):
 
         logger.info("[AGENT] Selesai menganalisis, tidak butuh tool lagi.")
 
-        # [DAY 343] response.text bisa None (mis. diblokir safety filter)
+        #  response.text bisa None (mis. diblokir safety filter)
         teks = response.text or "Maaf, saya belum bisa menjawab itu. Coba ubah pertanyaannya."
 
         if response.candidates and response.candidates[0].content:

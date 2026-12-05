@@ -449,15 +449,12 @@ async def soft_delete_batch_from_db(batch_id: str, api_key: str = Depends(verify
         conn.close()
 
 
-# [DAY 343] dibuat sync (def) supaya FastAPI menjalankannya di threadpool.
-# Sebelumnya async def memanggil jalankan_agent() yang blocking -> event loop
-# seluruh API ikut tertahan selama agent bekerja.
 @app.post("/agent/chat")
 def chat_dengan_agent(data: AgentRequest, payload: dict = Depends(verify_jwt)):
     logger.info(f"User {payload['username']} bertanya: {data.pertanyaan}")
 
     try:
-        # [DAY 343] username diteruskan -> audit log & session jadi per-user
+        
         hasil = jalankan_agent(
             data.pertanyaan,
             role=payload.get("role", "operator"),
