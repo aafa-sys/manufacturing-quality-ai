@@ -134,7 +134,6 @@ services:
       - DB_PORT=5432
       - DB_NAME=manufacturing_ai_system
       - DB_USER=${AGENT_WRITER_USER}
-      - agent_writer_password
       - MQTT_HOST=mqtt-broker
       - PYTHONUNBUFFERED=1
     secrets:
@@ -202,6 +201,19 @@ services:
         condition: service_healthy
     networks:
       - backend_net
+  nginx:
+    image: nginx:alpine
+    container_name: manufacturing-nginx
+    ports:
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/certs:/etc/nginx/certs:ro
+    depends_on:
+      - api
+      - app
+    networks:
+      - frontend_net
 
 volumes:
   postgres_data:
@@ -225,3 +237,5 @@ secrets:
     file: ./secrets/gemini_api_key.txt
   api_key:
     file: ./secrets/api_key.txt
+
+
