@@ -12,6 +12,11 @@ import logging
 
 import jwt
 import bcrypt
+import io
+import PIL.Image
+from fastapi import UploadFile, File
+from google import genai
+from config import get_secret
 
 import db
 import analisis
@@ -464,3 +469,53 @@ def chat_dengan_agent(data: AgentRequest, payload: dict = Depends(verify_jwt)):
     except Exception as e:
         logger.error(f"Gagal memanggil agent: {str(e)}")
         raise HTTPException(500, f"Agent error: {e}")
+
+@app.post("/analyze-image")
+async def analyze_image(file: UploadFile = File(...), payload: dict = Depends(verify_jwt)):
+    # 1. Cek Keamanan (RBAC): Hanya admin/manager yang boleh upload gambar
+    if payload["role"] not in ("admin", "manager"):
+        raise HTTPException(status_code=403, detail="Akses ditolak. Hanya Admin/Manager yang bisa menganalisis gambar.")
+    
+    try:
+        # 2. Baca File Gambar dari Request
+        contents = await file.read()
+        img = PIL.Image.open(io.BytesIO(contents))
+        
+        # 3. Siapkan Client Gemini & Kirim Gambar
+        
+        client = genai.Client(api_key=get_secret("GEMINI_API_KEY"))
+        
+        response = client.models.generate_content(
+            model="gemini-3.5-flash", 
+            contents=["Tolong analisis gambar mesin ini. Apakah ada cacat atau anomali? Jelaskan secara detail.", img]
+        )
+        hasil_ai = response.text
+        
+        # 4. Simpan Hasil ke Database
+        conn = db.get_writer_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "INSERT INTO vision_logs (nama_file, hasil_analisis) VALUES (%s, %s)",
+                (file.filename, hasil_ai)
+            )
+            conn.commit()
+            cur.close()
+        except Exception as e:
+            conn.rollback()
+            logger.error(f"Gagal simpan log vision ke DB: {e}")
+            
+        finally:
+            conn.close()
+
+        # 5. Return Hasil ke Streamlit
+        logger.info(f"Berhasil analisis gambar: {file.filename} oleh {payload['username']}")
+        return {
+            "status": "sukses",
+            "pesan": f"Gambar {file.filename} berhasil dianalisis.",
+            "hasil_ai": hasil_ai
+        }
+
+    except Exception as e:
+        logger.error(f"Error di analyze_image: {e}")
+        raise HTTPException(status_code=500, detail=f"Gagal memproses gambar: {e}")
