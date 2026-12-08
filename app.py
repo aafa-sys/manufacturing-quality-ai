@@ -86,8 +86,8 @@ else:
                         jawaban = "Error."
             st.session_state.messages.append({"role": "assistant", "content": jawaban})
 
-    # ==========================================
-    # TAB 2: VISION AI (Fitur Baru Hari Ini!)
+        # ==========================================
+    # TAB 2: VISION AI
     # ==========================================
     with tab2:
         st.subheader("Analisis Cacat Mesin / Produk")
@@ -100,12 +100,13 @@ else:
             # Tampilkan preview gambar
             st.image(uploaded_file, caption="Gambar yang di-upload", use_container_width=True)
             
+            # ==========================================
+            # TOMBOL 1 (Gemini)
+            # ==========================================
             if st.button("Analisis Gambar Ini"):
-                with st.spinner("Mengirim gambar ke AI..."):
+                with st.spinner("Mengirim gambar ke Gemini..."):
                     try:
                         headers = {"Authorization": f"Bearer {st.session_state['token']}"}
-                        
-                        # Kirim sebagai FILE (multipart/form-data), bukan JSON
                         files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
                         
                         res = requests.post(
@@ -117,8 +118,34 @@ else:
                         if res.status_code == 200:
                             hasil = res.json()["hasil_ai"]
                             st.success("Analisis Selesai!")
-                            st.markdown("### Hasil dari AI:")
                             st.info(hasil)
+                        else:
+                            st.error(f"Gagal: {res.text}")
+                            
+                    except Exception as e:
+                        st.error(f"Error koneksi: {e}")
+
+            # ==========================================
+            # TOMBOL 2 (OpenCV) 
+            # ==========================================
+            if st.button("Deteksi Objek (OpenCV)"):
+                with st.spinner("Memproses gambar dengan OpenCV..."):
+                    try:
+                        headers = {"Authorization": f"Bearer {st.session_state['token']}"}
+                        files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
+                        
+                        res = requests.post(
+                            "http://api:8000/detect-objects", 
+                            files=files, 
+                            headers=headers
+                        )
+                        
+                        if res.status_code == 200:
+                            data = res.json()
+                            st.success(f"Berhasil! Menemukan {data['jumlah_objek']} objek.")
+                            
+                            # Tampilkan gambar hasil deteksi
+                            st.image(data['gambar_hasil'], caption="Kotak Hijau = Objek", use_container_width=True)
                         else:
                             st.error(f"Gagal: {res.text}")
                             

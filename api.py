@@ -9,7 +9,8 @@ from datetime import datetime, timedelta, timezone
 import os
 import time
 import logging
-
+import cv2
+import numpy as np
 import jwt
 import bcrypt
 import io
@@ -519,3 +520,48 @@ async def analyze_image(file: UploadFile = File(...), payload: dict = Depends(ve
     except Exception as e:
         logger.error(f"Error di analyze_image: {e}")
         raise HTTPException(status_code=500, detail=f"Gagal memproses gambar: {e}")
+
+
+@app.post("/detect-objects")
+async def detect_objects(file: UploadFile = File(...), payload: dict = Depends(verify_jwt)):
+    try:
+        # 1. Baca file yang dikirim Streamlit (bentuknya bytes)
+        contents = await file.read()
+        
+        # 2. Ubah bytes jadi Numpy Array
+        nparr = np.frombuffer(contents, np.uint8)
+        
+        # 3. OpenCV baca gambar dari Numpy Array
+        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        
+        if img is None:
+            raise HTTPException(400, "Format gambar tidak valid")
+
+        # 4. LOGIKA OPENCV 
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        blur = cv2.GaussianBlur(gray, (5, 5), 0)
+        edges = cv2.Canny(blur, 50, 150)
+        contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        jumlah_objek = 0
+        for contour in contours:
+            if cv2.contourArea(contour) > 100:
+                x, y, w, h = cv2.boundingRect(contour)
+                cv2.rectangle(img, (x, y), (x+w, y+h), (0, 255, 0), 2)
+                jumlah_objek += 1
+
+        # 5. Simpan gambar hasil deteksi ke folder images
+        output_path = 'images/hasil_api.jpg'
+        cv2.imwrite(output_path, img)
+
+        # 6. Return hasil ke Streamlit
+        logger.info(f"Deteksi objek selesai: {jumlah_objek} objek oleh {payload['username']}")
+        return {
+            "status": "sukses",
+            "jumlah_objek": jumlah_objek,
+            "gambar_hasil": output_path
+        }
+
+    except Exception as e:
+        logger.error(f"Error detect_objects: {e}")
+        raise HTTPException(500, f"Gagal deteksi: {e}")
