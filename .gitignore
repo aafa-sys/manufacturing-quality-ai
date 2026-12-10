@@ -1,18 +1,37 @@
+# --- Environment & Secrets ---
 .env
 .env.*
-app.log
-logs/
+!.env.example
+secrets/
+
+# --- Python & Cache ---
 __pycache__/
 *.pyc
-portofolio/
+.pytest_cache/
 .venv/
-manufactur/
-*.xlsx
-*.xls
-*.csv
+venv/
+
+# --- Model AI & Data Besar ---
+*.pt
+*.pth
+*.onnx
+models/
 *.sql
 backup_pabrik.sql
 backup_pabrik_plain.sql
-!.env.example
+*.xlsx
+*.xls
+*.csv
+
+# --- Logs ---
+app.log
 agent_audit.log
-secrets/
+logs/
+
+# --- File Generate / Output ---
+images/
+*.png
+*.jpg
+*.jpeg
+portofolio/
+manufactur/
