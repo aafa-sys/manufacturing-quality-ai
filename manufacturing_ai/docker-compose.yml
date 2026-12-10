@@ -1,0 +1,243 @@
+
+# Perubahan inti:
+#   - healthcheck + restart policy (resilient cold start)
+#   - gateway pakai agent_writer (least privilege), bukan postgres
+#   - app tidak lagi memegang kredensial DB/Gemini (zero trust tuntas)
+#   - PLC host stabil via host.docker.internal
+# Arsitektur & network isolation (Day 339) TIDAK diubah.
+# ============================================================
+
+services:
+  # ------------------------------------------------------------
+  # 1. DATABASE (backend)
+  # ------------------------------------------------------------
+  db:
+    image: postgres:15-alpine
+    container_name: manufacturing-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+      POSTGRES_DB: manufacturing_ai_system
+    secrets:
+      - db_password
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - backend_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d manufacturing_ai_system"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  # ------------------------------------------------------------
+  # 2. STREAMLIT (frontend) — TIDAK lagi pegang kredensial DB/AI
+  #    app.py hanya memanggil http://api:8000 (terverifikasi)
+  # ------------------------------------------------------------
+  app:
+    build: .
+    container_name: manufacturing-app
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8501:8501"
+    volumes:                
+      - .:/app             
+    environment:
+      - API_BASE_URL=http://api:8000
+      - PYTHONUNBUFFERED=1
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - frontend_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+
+  # ------------------------------------------------------------
+  # 3. MQTT BROKER (backend)
+  # ------------------------------------------------------------
+  mqtt-broker:
+    image: eclipse-mosquitto:latest
+    container_name: mqtt-broker
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:1883:1883"
+    networks:
+      - backend_net
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_pub -h 127.0.0.1 -t 'health/ping' -m ok || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  # ------------------------------------------------------------
+  # 4. FASTAPI (jembatan frontend & backend)
+  # ------------------------------------------------------------
+  api:
+    build: .
+    container_name: manufacturing-api
+    restart: unless-stopped
+    command: uvicorn api:app --host 0.0.0.0 --port 8000
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - .:/app
+    environment:
+      - DB_HOST=db
+      - DB_PORT=5432
+      - DB_NAME=manufacturing_ai_system
+      - DB_USER=${DB_USER}
+      - AGENT_DB_USER=${AGENT_DB_USER}
+      - AGENT_WRITER_USER=${AGENT_WRITER_USER}
+      - JWT_EXPIRE_HOURS=${JWT_EXPIRE_HOURS}
+      - PYTHONUNBUFFERED=1
+
+    secrets:
+      - db_password
+      - agent_db_password
+      - agent_writer_password
+      - jwt_secret
+      - gemini_api_key
+      - api_key
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - frontend_net
+      - backend_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # ------------------------------------------------------------
+  # 5. GATEWAY MQTT — pakai agent_writer (least privilege)
+  # ------------------------------------------------------------
+  gateway-mqtt:
+    build: .
+    container_name: gateway-mqtt
+    restart: unless-stopped
+    command: python gateways/mqtt_worker.py
+    volumes:
+      - .:/app
+    environment:
+      - DB_HOST=db
+      - DB_PORT=5432
+      - DB_NAME=manufacturing_ai_system
+      - DB_USER=${AGENT_WRITER_USER}
+      - MQTT_HOST=mqtt-broker
+      - PYTHONUNBUFFERED=1
+    secrets:
+      - agent_writer_password
+    depends_on:
+      db:
+        condition: service_healthy
+      mqtt-broker:
+        condition: service_healthy
+    networks:
+      - backend_net
+
+  # ------------------------------------------------------------
+  # 6. GATEWAY PLC
+  # ------------------------------------------------------------
+  gateway-plc:
+    build: .
+    container_name: gateway-plc
+    restart: unless-stopped
+    command: python gateways/plc_worker.py
+    volumes:
+      - .:/app
+    environment:
+      - DB_HOST=db
+      - DB_PORT=5432
+      - DB_NAME=manufacturing_ai_system
+      - DB_USER=${AGENT_WRITER_USER}
+      - PLC_HOST=${PLC_HOST:-host.docker.internal}
+      - PYTHONUNBUFFERED=1
+
+    secrets:
+      - agent_writer_password
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - backend_net
+
+  # ------------------------------------------------------------
+  # 7. GATEWAY OPC UA
+  # ------------------------------------------------------------
+  gateway-opcua:
+    build: .
+    container_name: gateway-opcua
+    restart: unless-stopped
+    command: python gateways/opcua_worker.py
+    volumes:
+      - .:/app
+    environment:
+      - DB_HOST=db
+      - DB_PORT=5432
+      - DB_NAME=manufacturing_ai_system
+      - DB_USER=${AGENT_WRITER_USER}
+      - OPCUA_HOST=host.docker.internal
+      - PYTHONUNBUFFERED=1
+
+    secrets:
+      - agent_writer_password
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - backend_net
+  nginx:
+    image: nginx:alpine
+    container_name: manufacturing-nginx
+    ports:
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/certs:/etc/nginx/certs:ro
+    depends_on:
+      - api
+      - app
+    networks:
+      - frontend_net
+
+volumes:
+  postgres_data:
+
+networks:
+  frontend_net:
+    driver: bridge
+  backend_net:
+    driver: bridge
+
+secrets:
+  db_password:
+    file: ./secrets/db_password.txt
+  agent_db_password:
+    file: ./secrets/agent_db_password.txt
+  agent_writer_password:
+    file: ./secrets/agent_writer_password.txt
+  jwt_secret:
+    file: ./secrets/jwt_secret.txt
+  gemini_api_key:
+    file: ./secrets/gemini_api_key.txt
+  api_key:
+    file: ./secrets/api_key.txt
+
+

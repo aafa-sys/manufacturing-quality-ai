@@ -18,6 +18,7 @@ import PIL.Image
 from fastapi import UploadFile, File
 from google import genai
 from config import get_secret
+from ultralytics import YOLO
 
 import db
 import analisis
@@ -28,7 +29,7 @@ from logger_config import setup_logger
 setup_logger()
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Manufacturing AI API")
+app = FastAPI(title="Manufacturing AI API",root_path="/api")
 security = HTTPBearer()
 
 # [DAY 343] store dipisah: /analyze dan /login tidak saling mengunci
@@ -565,3 +566,48 @@ async def detect_objects(file: UploadFile = File(...), payload: dict = Depends(v
     except Exception as e:
         logger.error(f"Error detect_objects: {e}")
         raise HTTPException(500, f"Gagal deteksi: {e}")
+
+
+@app.post("/detect-defect")
+async def detect_defect(file: UploadFile = File(...), payload: dict = Depends(verify_jwt)):
+    try:
+        # 1. Baca file gambar
+        contents = await file.read()
+        
+        # 2. Ubah Bytes jadi Numpy Array & Baca pakai OpenCV
+        nparr = np.frombuffer(contents, np.uint8)
+        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+
+        if img is None:
+            raise HTTPException(400, "Format gambar tidak valid")
+
+        # 3. LOAD MODEL KUSTOM (Bukan yolov8n.pt lagi, tapi model_pabrik.pt)
+        model = YOLO('models/model_pabrik.pt')
+        
+        # 4. JALANKAN DETEKSI
+        results = model(img)
+
+        # 5. LOGIKA SOP PABRIK (BUSINESS LOGIC)
+        # Hitung berapa objek yang terdeteksi YOLO
+        jumlah_terdeteksi = len(results[0].boxes)
+        
+        if jumlah_terdeteksi > 0:
+            kesimpulan = f"⚠️ CACAT TERDETEKSI! Ada {jumlah_terdeteksi} anomali."
+        else:
+            kesimpulan = "✅ PRODUK BAGUS. Tidak ada anomali."
+
+        # 6. Simpan Gambar Hasil Bounding Box
+        output_path = 'images/hasil_defect.jpg'
+        results[0].save(output_path)
+
+        # 7. Return ke Streamlit
+        return {
+            "status": "sukses",
+            "kesimpulan": kesimpulan,
+            "jumlah_terdeteksi": jumlah_terdeteksi,
+            "gambar_hasil": output_path
+        }
+
+    except Exception as e:
+        logger.error(f"Error detect defect: {e}")
+        raise HTTPException(500, f"Gagal deteksi cacat: {e}")

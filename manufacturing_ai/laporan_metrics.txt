@@ -1,0 +1,10 @@
+
+=== LAPORAN METRICS ===
+
+Total Run      : 43
+Rata-rata Biaya: Rp 54.37
+Total Biaya    : Rp 2337.92
+
+--- Perbandingan Versi ---
+v2: 41 run, Rp 53.21/run, 18.0 batch
+v3: 2 run, Rp 78.12/run, 23.0 batch

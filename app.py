@@ -151,3 +151,30 @@ else:
                             
                     except Exception as e:
                         st.error(f"Error koneksi: {e}")
+
+                        # --- TOMBOL 3: DETEKSI CACAT YOLO CUSTOM ---
+            if st.button("Deteksi Cacat (YOLO Custom)"):
+                with st.spinner("Menjalankan model YOLO kustom..."):
+                    try:
+                        headers = {"Authorization": f"Bearer {st.session_state['token']}"}
+                        files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
+                        
+                        # Tembak API YOLO Custom
+                        res = requests.post(
+                            "http://api:8000/detect-defect", 
+                            files=files, 
+                            headers=headers
+                        )
+                        
+                        if res.status_code == 200:
+                            data = res.json()
+                            st.warning(data['kesimpulan']) # Pake st.warning biar ada warna kuning
+                            st.write(f"Jumlah Objek Terdeteksi: **{data['jumlah_terdeteksi']}**")
+                            
+                            # Tampilkan gambar hasil YOLO
+                            st.image(data['gambar_hasil'], caption="Hasil Deteksi YOLO (Simulasi)", use_container_width=True)
+                        else:
+                            st.error(f"Gagal: {res.text}")
+                            
+                    except Exception as e:
+                        st.error(f"Error koneksi: {e}")

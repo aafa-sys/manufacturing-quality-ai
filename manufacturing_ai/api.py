@@ -1,0 +1,613 @@
+from fastapi import FastAPI, HTTPException, Request, Header, Depends, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from pydantic import BaseModel
+from typing import Literal
+from datetime import datetime, timedelta, timezone
+
+import os
+import time
+import logging
+import cv2
+import numpy as np
+import jwt
+import bcrypt
+import io
+import PIL.Image
+from fastapi import UploadFile, File
+from google import genai
+from config import get_secret
+from ultralytics import YOLO
+
+import db
+import analisis
+import main
+from agent.agent import jalankan_agent
+from logger_config import setup_logger
+
+setup_logger()
+logger = logging.getLogger(__name__)
+
+app = FastAPI(title="Manufacturing AI API",root_path="/api")
+security = HTTPBearer()
+
+# [DAY 343] store dipisah: /analyze dan /login tidak saling mengunci
+rate_limit_store = {}
+login_rate_limit_store = {}
+
+origins = [
+    "http://localhost:3000",
+    "http://localhost:5173",
+    "http://127.0.0.1:3000",
+    "http://127.0.0.1:5173",
+]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    logger.error(f"Error di {request.url}: {exc}")
+    return JSONResponse(
+        status_code=500,
+        content={
+            "error": True,
+            "message": "terjadi kesalahan server",
+            "status_code": 500,
+        },
+    )
+
+
+def verify_api_key(x_api_key: str = Header(...)):
+    expected = os.getenv("API_KEY")
+    if x_api_key != expected:
+        raise HTTPException(401, "API key tidak valid")
+    return x_api_key
+
+
+def create_token(username: str, role: str) -> str:
+    payload = {
+        "username": username,
+        "role": role,
+        # [DAY 343] timezone-aware; datetime.utcnow() deprecated di Python 3.12+
+        "exp": datetime.now(timezone.utc)
+        + timedelta(hours=int(os.getenv("JWT_EXPIRE_HOURS", "24"))),
+    }
+    return jwt.encode(payload, os.getenv("JWT_SECRET"), algorithm="HS256")
+
+
+def verify_jwt(credentials: HTTPAuthorizationCredentials = Depends(security)) -> dict:
+    try:
+        token = credentials.credentials  # Ambil token langsung dari gembok
+        payload = jwt.decode(token, os.getenv("JWT_SECRET"), algorithms=["HS256"])
+        return payload
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(401, "Token expired")
+    except jwt.InvalidTokenError:
+        raise HTTPException(401, "Token invalid")
+
+def require_roles(*roles):
+    def _checker(payload: dict = Depends(verify_jwt)):
+        role = (payload.get("role") or "").strip().lower()
+        if role not in roles:
+            raise HTTPException(403, "Akses ditolak untuk role ini")
+        return payload
+    return _checker
+
+
+def cek_rate_limit(key, max_request=5, window_detik=60, store=None):
+    if store is None:
+        store = rate_limit_store
+    sekarang = time.time()
+    riwayat = store.get(key, [])
+    riwayat = [w for w in riwayat if sekarang - w < window_detik]
+
+    if len(riwayat) >= max_request:
+        store[key] = riwayat
+        return False
+
+    riwayat.append(sekarang)
+    store[key] = riwayat
+    return True
+
+
+# ============================================================
+# MODEL — didefinisikan di sini, SEBELUM dipakai di endpoint
+# ============================================================
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class BatchInput(BaseModel):
+    batch_no: str
+    product_code: str
+    product_name: str
+    shift: str
+    manufacturing_line: str
+    plan_qty: int
+
+
+class BatchResponse(BaseModel):
+    batch_id: str
+    batch_no: str
+    message: str
+
+
+class BatchUpdate(BaseModel):
+    actual_qty: int
+    reject_qty: int
+    qc_status: Literal["PASS", "FAIL", "REWORK", "HOLD"]
+
+
+class AgentRequest(BaseModel):
+    pertanyaan: str
+    role: str = "operator"  # deprecated — role sekarang diambil dari JWT
+
+
+# ============================================================
+# ENDPOINT
+# ============================================================
+
+@app.get("/")
+async def root():
+    return {"message": "Hello World"}
+
+
+# [DAY 343] WAJIB: readiness probe yang dipakai healthcheck docker-compose.
+# Tanpa auth (probe internal container).
+@app.get("/health")
+def health():
+    try:
+        conn = db.get_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT 1")
+            cur.fetchone()
+            cur.close()
+        finally:
+            conn.close()
+        return {"status": "ok", "database": "ok"}
+    except Exception as e:
+        logger.error(f"Healthcheck gagal: {e}")
+        raise HTTPException(status_code=503, detail="database belum siap")
+
+
+@app.post("/login")
+async def login(data: LoginRequest, request: Request):
+    # [DAY 343] proteksi brute force: maksimal 10 percobaan / menit / IP
+    client_ip = request.client.host
+    if not cek_rate_limit(
+        client_ip, max_request=10, window_detik=60, store=login_rate_limit_store
+    ):
+        logger.warning(f"Login rate limit kena dari {client_ip}")
+        raise HTTPException(429, "Terlalu banyak percobaan login. Coba lagi 1 menit.")
+
+    conn = db.get_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT password_hash, role FROM users WHERE username = %s", (data.username,)
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(401, "Username/password salah")
+        hash_db, role = row
+        if not bcrypt.checkpw(data.password.encode(), hash_db.encode()):
+            raise HTTPException(401, "Username/password salah")
+        token = create_token(data.username, role)
+        logger.info(f"Login sukses: {data.username} ({role}) dari {client_ip}")
+        return {"access_token": token, "token_type": "bearer", "role": role}
+    finally:
+        conn.close()
+
+
+@app.get("/batch/{batch_id}")
+async def ambil_batch(batch_id: str, payload: dict = Depends(require_roles("operator", "manager", "admin"))):
+    conn = db.get_connection()
+    try:
+        data = db.fetch_batch(conn, batch_id)
+        if not data:
+            raise HTTPException(404, "batch tidak di temukan")
+        return {
+            "batch_id": data[0],
+            "batch_no": data[1],
+            "product_code": data[2],
+            "product_name": data[3],
+            "shift": data[4],
+            "manufacturing_line": data[5],
+            "plan_qty": data[6],
+            "actual_qty": data[7],
+            "reject_qty": data[8],
+            "qc_status": data[9],
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/batches")
+def get_batches(shift: str = None, line: int = None, payload: dict = Depends(require_roles("manager", "admin"))):
+    return {"shift": shift, "line": line}
+
+
+@app.get("/batches/db")
+async def get_batch_from_db(page: int = Query(1, ge=1), limit: int = Query(10, ge=1, le=100), payload: dict = Depends(require_roles("manager", "admin"))):
+    conn = db.get_connection()
+    try:
+        offset = (page - 1) * limit
+        data = db.fetch_all_batches(conn, limit, offset)
+        total = db.count_batch(conn)
+        return {"total": total, "page": page, "limit": limit, "batches": data}
+    finally:
+        conn.close()
+
+
+@app.get("/rejects/db")
+async def get_reject_from_db(payload: dict = Depends(require_roles("manager", "admin"))):
+    conn = db.get_connection()
+    try:
+        data = db.fetch_reject_details(conn)
+        return {"total": len(data), "reject": data}
+    finally:
+        conn.close()
+
+
+@app.get("/problematic/db")
+async def get_problematic_from_db(threshold: int = 19, payload: dict = Depends(require_roles("manager", "admin"))):
+    conn = db.get_connection()
+    try:
+        data = db.fetch_problematic_batches(conn, threshold)
+        return {"total": len(data), "problematic": data}
+    finally:
+        conn.close()
+
+
+@app.get("/kpi")
+async def get_kpi_from_analisis(payload: dict = Depends(require_roles("manager", "admin"))):
+    conn = db.get_connection()
+    try:
+        data = db.fetch_all_batches(conn)
+        kpi, _ = analisis.hitung_kpi(data)
+        return kpi
+    finally:
+        conn.close()
+
+
+@app.post("/analyze")
+async def get_analyze_from_analisis(request: Request, api_key: str = Depends(verify_api_key)):
+    # [DAY 343] deklarasi di LUAR try -> aman dipakai di blok except
+    client_ip = request.client.host
+    waktu_mulai = time.time()
+
+    # [DAY 343] rate limit di luar try -> HTTPException(429) tidak ikut tertelan
+    if not cek_rate_limit(client_ip):
+        logger.warning(f"Rate limit kena dari {client_ip}")
+        raise HTTPException(429, "Terlalu banyak request. Coba lagi nanti.")
+
+    conn = db.get_connection()
+    try:
+        logger.info(f"Request dari {client_ip} - mulai")
+
+        analisis_result, decision, kpi = main.jalankan_analisis(conn)
+        id_baru = db.insert_analysis_log(
+            conn, analisis_result.kesimpulan, decision.status.value, kpi
+        )
+        durasi = time.time() - waktu_mulai
+        logger.info(f"Request dari {client_ip} selesai dalam {durasi:.2f} detik")
+
+        return {
+            "id": id_baru,
+            "kesimpulan": analisis_result.kesimpulan,
+            "status": decision.status.value,
+            "kpi": kpi,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        durasi = time.time() - waktu_mulai
+        logger.error(f"Request dari {client_ip} - error setelah {durasi:.2f} detik: {e}")
+        return {"status": "error", "message": str(e)}
+    finally:
+        conn.close()
+
+
+@app.get("/analyze")
+async def get_all_analysis_from_db(payload: dict = Depends(require_roles("manager", "admin"))):
+    conn = db.get_connection()
+    try:
+        data = db.fetch_all_analysis(conn)
+        if not data:
+            return {"total": 0, "analyses": []}
+
+        analyses = []
+        for row in data:
+            analyses.append({
+                "id": row[0],
+                "kesimpulan": row[1],
+                "status": row[2],
+                "kpi": row[3],
+                "created_at": row[4],
+            })
+
+        return {"total": len(analyses), "analyses": analyses}
+    finally:
+        conn.close()
+
+
+@app.get("/analyze/{analysis_id}")
+async def get_fetch_analyze_from_db(analysis_id: int, payload: dict = Depends(require_roles("manager", "admin"))):
+    conn = db.get_connection()
+    try:
+        data = db.fetch_analysis(conn, analysis_id)
+        if not data:
+            raise HTTPException(404, "data harus ada")
+        return {
+            "id": data[0],
+            "kesimpulan": data[1],
+            "status": data[2],
+            "kpi": data[3],
+            "created_at": data[4],
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/input-batch", response_model=BatchResponse)
+async def input_batch(data: BatchInput, api_key: str = Depends(verify_api_key)):
+    if not data.batch_no.strip():
+        raise HTTPException(status_code=400, detail="batch_no tidak boleh kosong")
+
+    conn = db.get_connection()
+    try:
+        id_baru = db.insert_batch(
+            conn,
+            data.batch_no,
+            data.product_code,
+            data.product_name,
+            data.shift,
+            data.manufacturing_line,
+            data.plan_qty,
+        )
+
+        if not id_baru:
+            raise HTTPException(500, "Gagal menyimpan data ke database")
+
+        return BatchResponse(
+            batch_id=id_baru,
+            batch_no=data.batch_no,
+            message=f"Data tersimpan dengan ID {id_baru}",
+        )
+    finally:
+        conn.close()
+
+
+@app.get("/products/db")
+async def get_produk_from_db(payload: dict = Depends(require_roles("operator", "manager", "admin"))):
+
+    conn = db.get_connection()
+    try:
+        data = db.fetch_all_products(conn)
+
+        if not data:
+            return {"total": 0, "products": []}
+
+        products = []
+        for row in data:
+            products.append({
+                "produk_code": row[0],
+                "produk_name": row[1],
+                "category": row[2],
+                "form": row[3],
+                "strength": row[4],
+                "unit": row[5],
+                "manufacturing_line": row[6],
+            })
+
+        return {"total": len(products), "products": products}
+    finally:
+        conn.close()
+
+
+@app.put("/batch/{batch_id}")
+async def update_batch_endpoint(batch_id: str, data: BatchUpdate, api_key: str = Depends(verify_api_key)):
+    conn = db.get_connection()
+    try:
+        hasil = db.update_batch(conn, batch_id, data.actual_qty, data.reject_qty, data.qc_status)
+
+        if not hasil:
+            raise HTTPException(404, "batch tidak di temukan")
+
+        batch = db.fetch_batch(conn, batch_id)
+
+        return {
+            "batch_id": batch[0],
+            "batch_no": batch[1],
+            "product_code": batch[2],
+            "product_name": batch[3],
+            "shift": batch[4],
+            "manufacturing_line": batch[5],
+            "plan_qty": batch[6],
+            "actual_qty": batch[7],
+            "reject_qty": batch[8],
+            "qc_status": batch[9],
+        }
+    finally:
+        conn.close()
+
+
+@app.delete("/batch/{batch_id}")
+async def soft_delete_batch_from_db(batch_id: str, api_key: str = Depends(verify_api_key)):
+    conn = db.get_connection()
+    try:
+        hasil = db.soft_delete_batch(conn, batch_id)
+        if not hasil:
+            raise HTTPException(404, "batch delete tidak di temukan")
+
+        return {"message": f"batch {hasil} berhasil di hapus"}
+    finally:
+        conn.close()
+
+
+@app.post("/agent/chat")
+def chat_dengan_agent(data: AgentRequest, payload: dict = Depends(verify_jwt)):
+    logger.info(f"User {payload['username']} bertanya: {data.pertanyaan}")
+
+    try:
+        
+        hasil = jalankan_agent(
+            data.pertanyaan,
+            role=payload.get("role", "operator"),
+            username=payload.get("username", "unknown"),
+        )
+        return {"hasil": hasil}
+    except Exception as e:
+        logger.error(f"Gagal memanggil agent: {str(e)}")
+        raise HTTPException(500, f"Agent error: {e}")
+
+@app.post("/analyze-image")
+async def analyze_image(file: UploadFile = File(...), payload: dict = Depends(verify_jwt)):
+    # 1. Cek Keamanan (RBAC): Hanya admin/manager yang boleh upload gambar
+    if payload["role"] not in ("admin", "manager"):
+        raise HTTPException(status_code=403, detail="Akses ditolak. Hanya Admin/Manager yang bisa menganalisis gambar.")
+    
+    try:
+        # 2. Baca File Gambar dari Request
+        contents = await file.read()
+        img = PIL.Image.open(io.BytesIO(contents))
+        
+        # 3. Siapkan Client Gemini & Kirim Gambar
+        
+        client = genai.Client(api_key=get_secret("GEMINI_API_KEY"))
+        
+        response = client.models.generate_content(
+            model="gemini-3.5-flash", 
+            contents=["Tolong analisis gambar mesin ini. Apakah ada cacat atau anomali? Jelaskan secara detail.", img]
+        )
+        hasil_ai = response.text
+        
+        # 4. Simpan Hasil ke Database
+        conn = db.get_writer_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "INSERT INTO vision_logs (nama_file, hasil_analisis) VALUES (%s, %s)",
+                (file.filename, hasil_ai)
+            )
+            conn.commit()
+            cur.close()
+        except Exception as e:
+            conn.rollback()
+            logger.error(f"Gagal simpan log vision ke DB: {e}")
+            
+        finally:
+            conn.close()
+
+        # 5. Return Hasil ke Streamlit
+        logger.info(f"Berhasil analisis gambar: {file.filename} oleh {payload['username']}")
+        return {
+            "status": "sukses",
+            "pesan": f"Gambar {file.filename} berhasil dianalisis.",
+            "hasil_ai": hasil_ai
+        }
+
+    except Exception as e:
+        logger.error(f"Error di analyze_image: {e}")
+        raise HTTPException(status_code=500, detail=f"Gagal memproses gambar: {e}")
+
+
+@app.post("/detect-objects")
+async def detect_objects(file: UploadFile = File(...), payload: dict = Depends(verify_jwt)):
+    try:
+        # 1. Baca file yang dikirim Streamlit (bentuknya bytes)
+        contents = await file.read()
+        
+        # 2. Ubah bytes jadi Numpy Array
+        nparr = np.frombuffer(contents, np.uint8)
+        
+        # 3. OpenCV baca gambar dari Numpy Array
+        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        
+        if img is None:
+            raise HTTPException(400, "Format gambar tidak valid")
+
+        # 4. LOGIKA OPENCV 
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        blur = cv2.GaussianBlur(gray, (5, 5), 0)
+        edges = cv2.Canny(blur, 50, 150)
+        contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        jumlah_objek = 0
+        for contour in contours:
+            if cv2.contourArea(contour) > 100:
+                x, y, w, h = cv2.boundingRect(contour)
+                cv2.rectangle(img, (x, y), (x+w, y+h), (0, 255, 0), 2)
+                jumlah_objek += 1
+
+        # 5. Simpan gambar hasil deteksi ke folder images
+        output_path = 'images/hasil_api.jpg'
+        cv2.imwrite(output_path, img)
+
+        # 6. Return hasil ke Streamlit
+        logger.info(f"Deteksi objek selesai: {jumlah_objek} objek oleh {payload['username']}")
+        return {
+            "status": "sukses",
+            "jumlah_objek": jumlah_objek,
+            "gambar_hasil": output_path
+        }
+
+    except Exception as e:
+        logger.error(f"Error detect_objects: {e}")
+        raise HTTPException(500, f"Gagal deteksi: {e}")
+
+
+@app.post("/detect-defect")
+async def detect_defect(file: UploadFile = File(...), payload: dict = Depends(verify_jwt)):
+    try:
+        # 1. Baca file gambar
+        contents = await file.read()
+        
+        # 2. Ubah Bytes jadi Numpy Array & Baca pakai OpenCV
+        nparr = np.frombuffer(contents, np.uint8)
+        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+
+        if img is None:
+            raise HTTPException(400, "Format gambar tidak valid")
+
+        # 3. LOAD MODEL KUSTOM (Bukan yolov8n.pt lagi, tapi model_pabrik.pt)
+        model = YOLO('models/model_pabrik.pt')
+        
+        # 4. JALANKAN DETEKSI
+        results = model(img)
+
+        # 5. LOGIKA SOP PABRIK (BUSINESS LOGIC)
+        # Hitung berapa objek yang terdeteksi YOLO
+        jumlah_terdeteksi = len(results[0].boxes)
+        
+        if jumlah_terdeteksi > 0:
+            kesimpulan = f"⚠️ CACAT TERDETEKSI! Ada {jumlah_terdeteksi} anomali."
+        else:
+            kesimpulan = "✅ PRODUK BAGUS. Tidak ada anomali."
+
+        # 6. Simpan Gambar Hasil Bounding Box
+        output_path = 'images/hasil_defect.jpg'
+        results[0].save(output_path)
+
+        # 7. Return ke Streamlit
+        return {
+            "status": "sukses",
+            "kesimpulan": kesimpulan,
+            "jumlah_terdeteksi": jumlah_terdeteksi,
+            "gambar_hasil": output_path
+        }
+
+    except Exception as e:
+        logger.error(f"Error detect defect: {e}")
+        raise HTTPException(500, f"Gagal deteksi cacat: {e}")
