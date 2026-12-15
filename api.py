@@ -701,3 +701,76 @@ async def detect_anomaly(file: UploadFile = File(...), payload: dict = Depends(v
     except Exception as e:
         logger.error(f"Error detect_anomaly: {e}")
         raise HTTPException(500, f"Gagal deteksi anomali: {e}")
+
+@app.post("/detect-hybrid")
+async def detect_hybrid(file: UploadFile = File(...), payload: dict = Depends(verify_jwt)):
+    try:
+        if ANOMALY_MODEL is None:
+            raise HTTPException(500, "Model anomaly tidak tersedia")
+
+        # 1. Baca file
+        contents = await file.read()
+
+        # 2. YOLO detection
+        nparr = np.frombuffer(contents, np.uint8)
+        img_cv2 = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if img_cv2 is None:
+            raise HTTPException(400, "Format gambar tidak valid")
+
+        yolo_model = YOLO('models/model_pabrik.pt')
+        yolo_results = yolo_model(img_cv2)
+        yolo_count = len(yolo_results[0].boxes)
+
+        # 3. Autoencoder detection
+        img_pil = PIL.Image.open(io.BytesIO(contents)).convert('L').resize((ANOMALY_IMG_SIZE, ANOMALY_IMG_SIZE))
+        img_array = np.array(img_pil, dtype=np.float32) / 255.0
+        tensor = torch.tensor(img_array).unsqueeze(0).unsqueeze(0)
+
+        with torch.no_grad():
+            reconstructed = ANOMALY_MODEL(tensor)
+        anomaly_error = ((reconstructed - tensor) ** 2).mean().item()
+        is_anomaly = anomaly_error > ANOMALY_THRESHOLD
+
+        # 4. KONSENSUS
+        yolo_says_defect = yolo_count > 0
+
+        if yolo_says_defect and is_anomaly:
+            status = "CACAT_CONFIRMED"
+            kesimpulan = f" CACAT TERKONFIRMASI — YOLO: {yolo_count} cacat, Autoencoder: error {anomaly_error:.5f}"
+            confidence = "tinggi"
+        elif not yolo_says_defect and not is_anomaly:
+            status = "BAGUS_CONFIRMED"
+            kesimpulan = f" PRODUK BAGUS — YOLO & Autoencoder sepakat normal"
+            confidence = "tinggi"
+        elif yolo_says_defect and not is_anomaly:
+            status = "NEED_REVIEW_YOLO_ONLY"
+            kesimpulan = f" PERLU REVIEW — YOLO: {yolo_count} cacat, tapi Autoencoder: normal (error {anomaly_error:.5f})"
+            confidence = "sedang"
+        else:
+            status = "NEED_REVIEW_ANOMALY_ONLY"
+            kesimpulan = f" PERLU REVIEW — Autoencoder: aneh (error {anomaly_error:.5f}), tapi YOLO: normal"
+            confidence = "sedang"
+
+        logger.info(f"[HYBRID] User {payload['username']} — yolo={yolo_count}, anomaly_error={anomaly_error:.5f}, status={status}")
+
+        return {
+            "status": status,
+            "kesimpulan": kesimpulan,
+            "confidence": confidence,
+            "yolo": {
+                "jumlah_terdeteksi": yolo_count,
+                "says_defect": yolo_says_defect,
+            },
+            "autoencoder": {
+                "error": round(anomaly_error, 5),
+                "threshold": round(ANOMALY_THRESHOLD, 5),
+                "is_anomaly": is_anomaly,
+            },
+            "gambar_hasil": 'images/hasil_defect.jpg' if yolo_says_defect else None,
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error detect_hybrid: {e}")
+        raise HTTPException(500, f"Gagal hybrid detection: {e}")

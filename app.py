@@ -178,8 +178,46 @@ else:
                             
                     except Exception as e:
                         st.error(f"Error koneksi: {e}")
+                        
+            st.markdown("---")
+            st.subheader(" Hybrid Detection (YOLO + Autoencoder)")
+            st.write("Gabungan dua model — **kesimpulan lebih cerdas**.")
+
+            if st.button(" Hybrid Detection (YOLO + Autoencoder)"):
+                with st.spinner("Menjalankan YOLO + Autoencoder..."):
+                    try:
+                        headers = {"Authorization": f"Bearer {st.session_state['token']}"}
+                        files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
+
+                        res = requests.post("http://api:8000/detect-hybrid", files=files, headers=headers)
+
+                        if res.status_code == 200:
+                            data = res.json()
+
+                            # Warna berdasarkan status
+                            status = data["status"]
+                            if status == "CACAT_CONFIRMED":
+                                st.error(f" **{data['kesimpulan']}**")
+                            elif status == "BAGUS_CONFIRMED":
+                                st.success(f"**{data['kesimpulan']}**")
+                            else:
+                                st.warning(f"**{data['kesimpulan']}**")
+
+                            # Metric
+                            col1, col2, col3 = st.columns(3)
+                            col1.metric("YOLO", f"{data['yolo']['jumlah_terdeteksi']} cacat")
+                            col2.metric("Autoencoder", f"error {data['autoencoder']['error']:.5f}")
+                            col3.metric("Confidence", data['confidence'].upper())
+
+                            # Detail
+                            with st.expander("Detail"):
+                                st.json(data)
+                        else:
+                            st.error(f"Gagal: {res.text}")
+                    except Exception as e:
+                        st.error(f"Error koneksi: {e}")
     with tab3:  # ← sesuaikan nomor — kalau sudah 3 tab, pakai tab4
-        st.subheader("🔍 Anomaly Detection (Autoencoder)")
+        st.subheader(" Anomaly Detection (Autoencoder)")
         st.write("Deteksi **apapun yang aneh** — tanpa perlu contoh cacat. Belajar dari foto normal.")
 
         uploaded_anom = st.file_uploader(
@@ -207,9 +245,9 @@ else:
                             data = res.json()
 
                             if data["is_anomaly"]:
-                                st.error(f"⚠️ **{data['label']}** — {data['kesimpulan']}")
+                                st.error(f" **{data['label']}** — {data['kesimpulan']}")
                             else:
-                                st.success(f"✅ **{data['label']}** — {data['kesimpulan']}")
+                                st.success(f" **{data['label']}** — {data['kesimpulan']}")
 
                             col1, col2, col3 = st.columns(3)
                             col1.metric("Error", f"{data['error']:.5f}")
