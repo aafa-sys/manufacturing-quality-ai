@@ -19,6 +19,8 @@ from fastapi import UploadFile, File
 from google import genai
 from config import get_secret
 from ultralytics import YOLO
+import torch
+import torch.nn as nn
 
 import db
 import analisis
@@ -28,6 +30,45 @@ from logger_config import setup_logger
 
 setup_logger()
 logger = logging.getLogger(__name__)
+
+
+
+ANOMALY_MODEL = None
+ANOMALY_THRESHOLD = None
+ANOMALY_IMG_SIZE = 128
+
+class Autoencoder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.encoder = nn.Sequential(
+            nn.Conv2d(1, 16, 3, stride=2, padding=1), nn.ReLU(),
+            nn.Conv2d(16, 32, 3, stride=2, padding=1), nn.ReLU(),
+            nn.Conv2d(32, 64, 3, stride=2, padding=1), nn.ReLU(),
+            nn.Conv2d(64, 128, 3, stride=2, padding=1), nn.ReLU(),
+            nn.Flatten(),
+            nn.Linear(128 * 8 * 8, 64),
+        )
+        self.decoder = nn.Sequential(
+            nn.Linear(64, 128 * 8 * 8),
+            nn.Unflatten(1, (128, 8, 8)),
+            nn.ConvTranspose2d(128, 64, 3, stride=2, padding=1, output_padding=1), nn.ReLU(),
+            nn.ConvTranspose2d(64, 32, 3, stride=2, padding=1, output_padding=1), nn.ReLU(),
+            nn.ConvTranspose2d(32, 16, 3, stride=2, padding=1, output_padding=1), nn.ReLU(),
+            nn.ConvTranspose2d(16, 1, 3, stride=2, padding=1, output_padding=1), nn.Sigmoid(),
+        )
+    def forward(self, x):
+        return self.decoder(self.encoder(x))
+
+try:
+    checkpoint = torch.load('models/autoencoder_anomaly.pth', map_location='cpu', weights_only=False)
+    ANOMALY_MODEL = Autoencoder()
+    ANOMALY_MODEL.load_state_dict(checkpoint['model_state_dict'])
+    ANOMALY_MODEL.eval()
+    ANOMALY_THRESHOLD = checkpoint['threshold']
+    ANOMALY_IMG_SIZE = checkpoint.get('img_size', 128)
+    logger.info(f"[ANOMALY] Model loaded — threshold={ANOMALY_THRESHOLD:.5f}")
+except Exception as e:
+    logger.error(f"[ANOMALY] Gagal load model: {e}")
 
 app = FastAPI(title="Manufacturing AI API",root_path="/api")
 security = HTTPBearer()
@@ -611,3 +652,52 @@ async def detect_defect(file: UploadFile = File(...), payload: dict = Depends(ve
     except Exception as e:
         logger.error(f"Error detect defect: {e}")
         raise HTTPException(500, f"Gagal deteksi cacat: {e}")
+
+
+@app.post("/detect-anomaly")
+async def detect_anomaly(file: UploadFile = File(...), payload: dict = Depends(verify_jwt)):
+    try:
+        if ANOMALY_MODEL is None:
+            raise HTTPException(500, "Model anomaly tidak tersedia")
+
+        # 1. Baca file gambar
+        contents = await file.read()
+
+        # 2. Convert ke grayscale 128x128 — sama seperti training
+        img = PIL.Image.open(io.BytesIO(contents)).convert('L').resize((ANOMALY_IMG_SIZE, ANOMALY_IMG_SIZE))
+        img_array = np.array(img, dtype=np.float32) / 255.0
+
+        # 3. Tensor shape (1, 1, 128, 128)
+        tensor = torch.tensor(img_array).unsqueeze(0).unsqueeze(0)
+
+        # 4. Forward pass
+        with torch.no_grad():
+            reconstructed = ANOMALY_MODEL(tensor)
+
+        # 5. Hitung error rekonstruksi
+        error = ((reconstructed - tensor) ** 2).mean().item()
+
+        # 6. Klasifikasi berdasarkan threshold
+        is_anomaly = error > ANOMALY_THRESHOLD
+
+        if is_anomaly:
+            kesimpulan = f"⚠️ ANOMALI terdeteksi (error={error:.5f}, threshold={ANOMALY_THRESHOLD:.5f})"
+        else:
+            kesimpulan = f"✅ NORMAL (error={error:.5f}, threshold={ANOMALY_THRESHOLD:.5f})"
+
+        logger.info(f"[ANOMALY] User {payload['username']} — error={error:.5f}, is_anomaly={is_anomaly}")
+
+        return {
+            "status": "sukses",
+            "kesimpulan": kesimpulan,
+            "error": round(error, 5),
+            "threshold": round(ANOMALY_THRESHOLD, 5),
+            "label": "ANOMALI" if is_anomaly else "NORMAL",
+            "is_anomaly": is_anomaly,
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error detect_anomaly: {e}")
+        raise HTTPException(500, f"Gagal deteksi anomali: {e}")

@@ -51,7 +51,7 @@ if "token" not in st.session_state:
     st.warning("⚠️ Silakan login terlebih dahulu di sidebar kiri.")
 else:
     # BUAT 2 TAB
-    tab1, tab2 = st.tabs(["💬 Chat AI (Database)", "📸 Vision AI (Gambar)"])
+    tab1, tab2, tab3 = st.tabs(["💬 Chat AI (Database)", "📸 Vision AI (Gambar)", "anomaly detection"])
     
     # ==========================================
     # TAB 1: CHAT AI (Kode Lama Lu)
@@ -176,5 +176,46 @@ else:
                         else:
                             st.error(f"Gagal: {res.text}")
                             
+                    except Exception as e:
+                        st.error(f"Error koneksi: {e}")
+    with tab3:  # ← sesuaikan nomor — kalau sudah 3 tab, pakai tab4
+        st.subheader("🔍 Anomaly Detection (Autoencoder)")
+        st.write("Deteksi **apapun yang aneh** — tanpa perlu contoh cacat. Belajar dari foto normal.")
+
+        uploaded_anom = st.file_uploader(
+            "Upload foto untuk anomaly detection",
+            type=["jpg", "jpeg", "png"],
+            key="anom_upload"
+        )
+
+        if uploaded_anom is not None:
+            st.image(uploaded_anom, caption="Foto yang di-upload", use_container_width=True)
+
+            if st.button("Deteksi Anomali (Autoencoder)"):
+                with st.spinner("Menganalisis..."):
+                    try:
+                        headers = {"Authorization": f"Bearer {st.session_state['token']}"}
+                        files = {"file": (uploaded_anom.name, uploaded_anom.getvalue(), uploaded_anom.type)}
+
+                        res = requests.post(
+                            "http://api:8000/detect-anomaly",
+                            files=files,
+                            headers=headers
+                        )
+
+                        if res.status_code == 200:
+                            data = res.json()
+
+                            if data["is_anomaly"]:
+                                st.error(f"⚠️ **{data['label']}** — {data['kesimpulan']}")
+                            else:
+                                st.success(f"✅ **{data['label']}** — {data['kesimpulan']}")
+
+                            col1, col2, col3 = st.columns(3)
+                            col1.metric("Error", f"{data['error']:.5f}")
+                            col2.metric("Threshold", f"{data['threshold']:.5f}")
+                            col3.metric("Status", data['label'])
+                        else:
+                            st.error(f"Gagal: {res.text}")
                     except Exception as e:
                         st.error(f"Error koneksi: {e}")
