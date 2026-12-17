@@ -36,9 +36,10 @@ logger = logging.getLogger(__name__)
 ANOMALY_MODEL = None
 ANOMALY_THRESHOLD = None
 ANOMALY_IMG_SIZE = 128
-#kalibrasi agresif
-ANOMALY_THRESHOLD_NORMAL = 0.01032    #  NORMAL
-ANOMALY_THRESHOLD_CACAT = 0.01231     #  CACAT
+# 3-tier threshold — kalibrasi split grup (dari valid)
+ANOMALY_THRESHOLD_NORMAL = 0.01768    #  = NORMAL
+ANOMALY_THRESHOLD_CACAT = 0.02968     # = CACAT
+
 
 
 class Autoencoder(nn.Module):
