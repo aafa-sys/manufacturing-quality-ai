@@ -20,7 +20,7 @@ with st.sidebar:
     st.write("---")
     
     if "token" not in st.session_state:
-        st.subheader("🔐 Login Akses")
+        st.subheader("Login Akses")
         username = st.text_input("Username")
         password = st.text_input("Password", type="password")
         
@@ -35,8 +35,8 @@ with st.sidebar:
             else:
                 st.error("Username atau password salah!")
     else:
-        st.success(f"System Online 🟢")
-        st.write(f"👨‍💼 **Role:** {st.session_state['role'].capitalize()}")
+        st.success(f"System Online ")
+        st.write(f" **Role:** {st.session_state['role'].capitalize()}")
         if st.button("Logout"):
             del st.session_state["token"]
             del st.session_state["role"]
@@ -48,13 +48,18 @@ st.write("Tanyakan data produksi atau unggah gambar mesin untuk dianalisis.")
 
 # Cek Login
 if "token" not in st.session_state:
-    st.warning("⚠️ Silakan login terlebih dahulu di sidebar kiri.")
+    st.warning("Silakan login terlebih dahulu di sidebar kiri.")
 else:
-    # BUAT 2 TAB
-    tab1, tab2, tab3 = st.tabs(["💬 Chat AI (Database)", "📸 Vision AI (Gambar)", "anomaly detection"])
-    
+    # 4 TAB
+    tab1, tab2, tab3, tab4 = st.tabs([
+        "💬 Chat AI (Database)",
+        "📸 Vision AI (Gambar)",
+        "🔍 Anomaly Detection",
+        "📹 Video Detection"
+    ])
+
     # ==========================================
-    # TAB 1: CHAT AI (Kode Lama Lu)
+    # TAB 1: CHAT AI
     # ==========================================
     with tab1:
         if "messages" not in st.session_state:
@@ -74,7 +79,7 @@ else:
                     try:
                         headers = {"Authorization": f"Bearer {st.session_state['token']}"}
                         res = requests.post("http://api:8000/agent/chat", json={"pertanyaan": prompt}, headers=headers)
-                        
+
                         if res.status_code == 200:
                             jawaban = res.json()["hasil"]
                             st.markdown(jawaban)
@@ -86,138 +91,115 @@ else:
                         jawaban = "Error."
             st.session_state.messages.append({"role": "assistant", "content": jawaban})
 
-        # ==========================================
+    # ==========================================
     # TAB 2: VISION AI
     # ==========================================
     with tab2:
         st.subheader("Analisis Cacat Mesin / Produk")
         st.write("Upload gambar (JPG/PNG) dan biarkan AI menganalisisnya.")
-        
-        # File Uploader
+
         uploaded_file = st.file_uploader("Pilih Gambar", type=["jpg", "jpeg", "png"])
-        
+
         if uploaded_file is not None:
-            # Tampilkan preview gambar
             st.image(uploaded_file, caption="Gambar yang di-upload", use_container_width=True)
-            
-            # ==========================================
-            # TOMBOL 1 (Gemini)
-            # ==========================================
+
+            # TOMBOL 1: Gemini
             if st.button("Analisis Gambar Ini"):
                 with st.spinner("Mengirim gambar ke Gemini..."):
                     try:
                         headers = {"Authorization": f"Bearer {st.session_state['token']}"}
                         files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
-                        
-                        res = requests.post(
-                            "http://api:8000/analyze-image", 
-                            files=files, 
-                            headers=headers
-                        )
-                        
+                        res = requests.post("http://api:8000/analyze-image", files=files, headers=headers)
+
                         if res.status_code == 200:
                             hasil = res.json()["hasil_ai"]
                             st.success("Analisis Selesai!")
                             st.info(hasil)
                         else:
                             st.error(f"Gagal: {res.text}")
-                            
                     except Exception as e:
                         st.error(f"Error koneksi: {e}")
 
-            # ==========================================
-            # TOMBOL 2 (OpenCV) 
-            # ==========================================
+            # TOMBOL 2: OpenCV
             if st.button("Deteksi Objek (OpenCV)"):
                 with st.spinner("Memproses gambar dengan OpenCV..."):
                     try:
                         headers = {"Authorization": f"Bearer {st.session_state['token']}"}
                         files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
-                        
-                        res = requests.post(
-                            "http://api:8000/detect-objects", 
-                            files=files, 
-                            headers=headers
-                        )
-                        
+                        res = requests.post("http://api:8000/detect-objects", files=files, headers=headers)
+
                         if res.status_code == 200:
                             data = res.json()
                             st.success(f"Berhasil! Menemukan {data['jumlah_objek']} objek.")
-                            
-                            # Tampilkan gambar hasil deteksi
                             st.image(data['gambar_hasil'], caption="Kotak Hijau = Objek", use_container_width=True)
                         else:
                             st.error(f"Gagal: {res.text}")
-                            
                     except Exception as e:
                         st.error(f"Error koneksi: {e}")
 
-                        # --- TOMBOL 3: DETEKSI CACAT YOLO CUSTOM ---
+            # TOMBOL 3: YOLO Custom
             if st.button("Deteksi Cacat (YOLO Custom)"):
                 with st.spinner("Menjalankan model YOLO kustom..."):
                     try:
                         headers = {"Authorization": f"Bearer {st.session_state['token']}"}
                         files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
-                        
-                        # Tembak API YOLO Custom
-                        res = requests.post(
-                            "http://api:8000/detect-defect", 
-                            files=files, 
-                            headers=headers
-                        )
-                        
+                        res = requests.post("http://api:8000/detect-defect", files=files, headers=headers)
+
                         if res.status_code == 200:
                             data = res.json()
-                            st.warning(data['kesimpulan']) # Pake st.warning biar ada warna kuning
+                            st.warning(data['kesimpulan'])
                             st.write(f"Jumlah Objek Terdeteksi: **{data['jumlah_terdeteksi']}**")
-                            
-                            # Tampilkan gambar hasil YOLO
-                            st.image(data['gambar_hasil'], caption="Hasil Deteksi YOLO (Simulasi)", use_container_width=True)
+                            st.image(data['gambar_hasil'], caption="Hasil Deteksi YOLO", use_container_width=True)
                         else:
                             st.error(f"Gagal: {res.text}")
-                            
                     except Exception as e:
                         st.error(f"Error koneksi: {e}")
-                        
+
+            # ==========================================
+            # TOMBOL 4: HYBRID DETECTION — [DAY 364] 3-TIER
+            # ==========================================
             st.markdown("---")
-            st.subheader(" Hybrid Detection (YOLO + Autoencoder)")
+            st.subheader("🔀 Hybrid Detection (YOLO + Autoencoder)")
             st.write("Gabungan dua model — **kesimpulan lebih cerdas**.")
 
-            if st.button(" Hybrid Detection (YOLO + Autoencoder)"):
+            if st.button("🔀 Hybrid Detection (YOLO + Autoencoder)"):
                 with st.spinner("Menjalankan YOLO + Autoencoder..."):
                     try:
                         headers = {"Authorization": f"Bearer {st.session_state['token']}"}
                         files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
-
                         res = requests.post("http://api:8000/detect-hybrid", files=files, headers=headers)
 
                         if res.status_code == 200:
                             data = res.json()
+                            status = data["status"]
 
                             # Warna berdasarkan status
-                            status = data["status"]
                             if status == "CACAT_CONFIRMED":
-                                st.error(f" **{data['kesimpulan']}**")
+                                st.error(f"⚠️ **{data['kesimpulan']}**")
                             elif status == "BAGUS_CONFIRMED":
-                                st.success(f"**{data['kesimpulan']}**")
+                                st.success(f"✅ **{data['kesimpulan']}**")
                             else:
-                                st.warning(f"**{data['kesimpulan']}**")
+                                st.warning(f"⚠️ **{data['kesimpulan']}**")
 
-                            # Metric
-                            col1, col2, col3 = st.columns(3)
+                            # 4 kolom — YOLO, AE Error, AE Label, Confidence
+                            col1, col2, col3, col4 = st.columns(4)
                             col1.metric("YOLO", f"{data['yolo']['jumlah_terdeteksi']} cacat")
-                            col2.metric("Autoencoder", f"error {data['autoencoder']['error']:.5f}")
-                            col3.metric("Confidence", data['confidence'].upper())
+                            col2.metric("AE Error", f"{data['autoencoder']['error']:.5f}")
+                            col3.metric("AE Label", data['autoencoder']['label'])
+                            col4.metric("Confidence", data['confidence'].upper())
 
-                            # Detail
                             with st.expander("Detail"):
                                 st.json(data)
                         else:
                             st.error(f"Gagal: {res.text}")
                     except Exception as e:
                         st.error(f"Error koneksi: {e}")
-    with tab3:  # ← sesuaikan nomor — kalau sudah 3 tab, pakai tab4
-        st.subheader(" Anomaly Detection (Autoencoder)")
+
+    
+    # TAB 3: ANOMALY DETECTION 
+    
+    with tab3:
+        st.subheader("🔍 Anomaly Detection (Autoencoder)")
         st.write("Deteksi **apapun yang aneh** — tanpa perlu contoh cacat. Belajar dari foto normal.")
 
         uploaded_anom = st.file_uploader(
@@ -234,25 +216,66 @@ else:
                     try:
                         headers = {"Authorization": f"Bearer {st.session_state['token']}"}
                         files = {"file": (uploaded_anom.name, uploaded_anom.getvalue(), uploaded_anom.type)}
-
-                        res = requests.post(
-                            "http://api:8000/detect-anomaly",
-                            files=files,
-                            headers=headers
-                        )
+                        res = requests.post("http://api:8000/detect-anomaly", files=files, headers=headers)
 
                         if res.status_code == 200:
                             data = res.json()
+                            label = data["label"]
 
-                            if data["is_anomaly"]:
-                                st.error(f" **{data['label']}** — {data['kesimpulan']}")
+                            # Warna 3-tier
+                            if label == "CACAT":
+                                st.error(f"⚠️ **CACAT** — {data['kesimpulan']}")
+                            elif label == "REVIEW":
+                                st.warning(f"⚠️ **REVIEW** — {data['kesimpulan']}")
                             else:
-                                st.success(f" **{data['label']}** — {data['kesimpulan']}")
+                                st.success(f"✅ **NORMAL** — {data['kesimpulan']}")
 
                             col1, col2, col3 = st.columns(3)
                             col1.metric("Error", f"{data['error']:.5f}")
-                            col2.metric("Threshold", f"{data['threshold']:.5f}")
-                            col3.metric("Status", data['label'])
+                            col2.metric("Threshold NORMAL", f"{data['threshold_normal']:.5f}")
+                            col3.metric("Threshold CACAT", f"{data['threshold_cacat']:.5f}")
+                        else:
+                            st.error(f"Gagal: {res.text}")
+                    except Exception as e:
+                        st.error(f"Error koneksi: {e}")
+
+    # ==========================================
+    # TAB 4: VIDEO DETECTION — [DAY 364] 3-TIER
+    # ==========================================
+    with tab4:
+        st.subheader("📹 Video Detection (Hybrid)")
+        st.write("Upload video pendek (MP4, ≤10 detik) — sistem analisis setiap 1 detik frame.")
+
+        uploaded_video = st.file_uploader(
+            "Upload video (MP4)",
+            type=["mp4", "avi", "mov"],
+            key="video_upload"
+        )
+
+        if uploaded_video is not None:
+            st.video(uploaded_video)
+
+            if st.button("📹 Analisis Video", key="btn_video"):
+                with st.spinner("Memproses video — ekstrak frame + hybrid detection..."):
+                    try:
+                        headers = {"Authorization": f"Bearer {st.session_state['token']}"}
+                        files = {"file": (uploaded_video.name, uploaded_video.getvalue(), uploaded_video.type)}
+                        res = requests.post("http://api:8000/detect-video", files=files, headers=headers, timeout=300)
+
+                        if res.status_code == 200:
+                            data = res.json()
+                            st.success(f"**{data['kesimpulan']}**")
+
+                            # 5 kolom — tambah REVIEW
+                            col1, col2, col3, col4, col5 = st.columns(5)
+                            col1.metric("Durasi", f"{data['video_info']['duration_sec']}s")
+                            col2.metric("Frame", data['video_info']['sampled_frames'])
+                            col3.metric("CACAT", data['summary']['cacat_confirmed'])
+                            col4.metric("REVIEW", data['summary']['need_review'])
+                            col5.metric("% Cacat", f"{data['summary']['defect_percentage']}%")
+
+                            st.subheader("Detail per Frame")
+                            st.dataframe(data['frames'])
                         else:
                             st.error(f"Gagal: {res.text}")
                     except Exception as e:

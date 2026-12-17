@@ -36,6 +36,10 @@ logger = logging.getLogger(__name__)
 ANOMALY_MODEL = None
 ANOMALY_THRESHOLD = None
 ANOMALY_IMG_SIZE = 128
+#kalibrasi agresif
+ANOMALY_THRESHOLD_NORMAL = 0.01032    #  NORMAL
+ANOMALY_THRESHOLD_CACAT = 0.01231     #  CACAT
+
 
 class Autoencoder(nn.Module):
     def __init__(self):
@@ -633,9 +637,9 @@ async def detect_defect(file: UploadFile = File(...), payload: dict = Depends(ve
         jumlah_terdeteksi = len(results[0].boxes)
         
         if jumlah_terdeteksi > 0:
-            kesimpulan = f"⚠️ CACAT TERDETEKSI! Ada {jumlah_terdeteksi} anomali."
+            kesimpulan = f" CACAT TERDETEKSI! Ada {jumlah_terdeteksi} anomali."
         else:
-            kesimpulan = "✅ PRODUK BAGUS. Tidak ada anomali."
+            kesimpulan = " PRODUK BAGUS. Tidak ada anomali."
 
         # 6. Simpan Gambar Hasil Bounding Box
         output_path = 'images/hasil_defect.jpg'
@@ -676,26 +680,31 @@ async def detect_anomaly(file: UploadFile = File(...), payload: dict = Depends(v
 
         # 5. Hitung error rekonstruksi
         error = ((reconstructed - tensor) ** 2).mean().item()
-
-        # 6. Klasifikasi berdasarkan threshold
-        is_anomaly = error > ANOMALY_THRESHOLD
-
-        if is_anomaly:
-            kesimpulan = f"⚠️ ANOMALI terdeteksi (error={error:.5f}, threshold={ANOMALY_THRESHOLD:.5f})"
+               #  3-tier classification
+        if error < ANOMALY_THRESHOLD_NORMAL:
+            label = "NORMAL"
+            confidence = "tinggi"
+            kesimpulan = f"✅ NORMAL (error={error:.5f} < {ANOMALY_THRESHOLD_NORMAL:.5f})"
+        elif error < ANOMALY_THRESHOLD_CACAT:
+            label = "REVIEW"
+            confidence = "sedang"
+            kesimpulan = f"⚠️ REVIEW — perlu cek manual (error={error:.5f} di zona {ANOMALY_THRESHOLD_NORMAL:.5f}–{ANOMALY_THRESHOLD_CACAT:.5f})"
         else:
-            kesimpulan = f"✅ NORMAL (error={error:.5f}, threshold={ANOMALY_THRESHOLD:.5f})"
+            label = "CACAT"
+            confidence = "tinggi"
+            kesimpulan = f"⚠️ CACAT terdeteksi (error={error:.5f} > {ANOMALY_THRESHOLD_CACAT:.5f})"
 
-        logger.info(f"[ANOMALY] User {payload['username']} — error={error:.5f}, is_anomaly={is_anomaly}")
+        logger.info(f"[ANOMALY] User {payload['username']} — error={error:.5f}, label={label}")
 
         return {
             "status": "sukses",
             "kesimpulan": kesimpulan,
             "error": round(error, 5),
-            "threshold": round(ANOMALY_THRESHOLD, 5),
-            "label": "ANOMALI" if is_anomaly else "NORMAL",
-            "is_anomaly": is_anomaly,
+            "threshold_normal": round(ANOMALY_THRESHOLD_NORMAL, 5),
+            "threshold_cacat": round(ANOMALY_THRESHOLD_CACAT, 5),
+            "label": label,
+            "confidence": confidence,
         }
-
     except HTTPException:
         raise
     except Exception as e:
@@ -729,27 +738,37 @@ async def detect_hybrid(file: UploadFile = File(...), payload: dict = Depends(ve
         with torch.no_grad():
             reconstructed = ANOMALY_MODEL(tensor)
         anomaly_error = ((reconstructed - tensor) ** 2).mean().item()
-        is_anomaly = anomaly_error > ANOMALY_THRESHOLD
-
-        # 4. KONSENSUS
+        
+        if anomaly_error < ANOMALY_THRESHOLD_NORMAL:
+            ae_label = "NORMAL"
+        elif anomaly_error < ANOMALY_THRESHOLD_CACAT:
+            ae_label = "REVIEW"
+        else:
+            ae_label = "CACAT"
+ 
         yolo_says_defect = yolo_count > 0
 
-        if yolo_says_defect and is_anomaly:
+        # Konsensus 3-tier
+        if yolo_says_defect and ae_label == "CACAT":
             status = "CACAT_CONFIRMED"
-            kesimpulan = f" CACAT TERKONFIRMASI — YOLO: {yolo_count} cacat, Autoencoder: error {anomaly_error:.5f}"
             confidence = "tinggi"
-        elif not yolo_says_defect and not is_anomaly:
+            kesimpulan = f" CACAT TERKONFIRMASI — YOLO: {yolo_count} cacat, Autoencoder: CACAT (error {anomaly_error:.5f})"
+        elif not yolo_says_defect and ae_label == "NORMAL":
             status = "BAGUS_CONFIRMED"
-            kesimpulan = f" PRODUK BAGUS — YOLO & Autoencoder sepakat normal"
             confidence = "tinggi"
-        elif yolo_says_defect and not is_anomaly:
+            kesimpulan = "PRODUK BAGUS — YOLO & Autoencoder sepakat normal"
+        elif yolo_says_defect and ae_label == "NORMAL":
             status = "NEED_REVIEW_YOLO_ONLY"
-            kesimpulan = f" PERLU REVIEW — YOLO: {yolo_count} cacat, tapi Autoencoder: normal (error {anomaly_error:.5f})"
             confidence = "sedang"
-        else:
+            kesimpulan = f" PERLU REVIEW — YOLO: {yolo_count} cacat, tapi Autoencoder: NORMAL"
+        elif not yolo_says_defect and ae_label == "CACAT":
             status = "NEED_REVIEW_ANOMALY_ONLY"
-            kesimpulan = f" PERLU REVIEW — Autoencoder: aneh (error {anomaly_error:.5f}), tapi YOLO: normal"
             confidence = "sedang"
+            kesimpulan = f"PERLU REVIEW — Autoencoder: CACAT (error {anomaly_error:.5f}), tapi YOLO: normal"
+        else:
+            status = "NEED_REVIEW"
+            confidence = "sedang"
+            kesimpulan = f" PERLU REVIEW — YOLO: {yolo_count} cacat, Autoencoder: {ae_label} (error {anomaly_error:.5f})"
 
         logger.info(f"[HYBRID] User {payload['username']} — yolo={yolo_count}, anomaly_error={anomaly_error:.5f}, status={status}")
 
@@ -762,15 +781,142 @@ async def detect_hybrid(file: UploadFile = File(...), payload: dict = Depends(ve
                 "says_defect": yolo_says_defect,
             },
             "autoencoder": {
-                "error": round(anomaly_error, 5),
-                "threshold": round(ANOMALY_THRESHOLD, 5),
-                "is_anomaly": is_anomaly,
+            "error": round(anomaly_error, 5),
+            "threshold_normal": round(ANOMALY_THRESHOLD_NORMAL, 5),
+            "threshold_cacat": round(ANOMALY_THRESHOLD_CACAT, 5),
+            "label": ae_label,
             },
             "gambar_hasil": 'images/hasil_defect.jpg' if yolo_says_defect else None,
-        }
+            }
 
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"Error detect_hybrid: {e}")
         raise HTTPException(500, f"Gagal hybrid detection: {e}")
+
+@app.post("/detect-video")
+async def detect_video(file: UploadFile = File(...), payload: dict = Depends(verify_jwt)):
+    """
+    Upload video -> ekstrak frame (setiap 1 detik) -> hybrid detection per frame -> summary.
+    """
+    temp_path = None
+    try:
+        if ANOMALY_MODEL is None:
+            raise HTTPException(500, "Model anomaly tidak tersedia")
+
+        contents = await file.read()
+        temp_path = f"temp_video_{int(time.time())}.mp4"
+        with open(temp_path, 'wb') as f:
+            f.write(contents)
+
+        cap = cv2.VideoCapture(temp_path)
+        if not cap.isOpened():
+            raise HTTPException(400, "Format video tidak valid")
+
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        duration_sec = total_frames / fps if fps > 0 else 0
+
+        sample_interval = max(1, int(fps))
+        yolo_model = YOLO('models/model_pabrik.pt')
+
+        results = []
+        frame_idx = 0
+        sampled = 0
+
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            if frame_idx % sample_interval == 0:
+                # YOLO
+                yolo_results = yolo_model(frame, verbose=False)
+                yolo_count = len(yolo_results[0].boxes)
+                            # Autoencoder
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                gray = cv2.resize(gray, (ANOMALY_IMG_SIZE, ANOMALY_IMG_SIZE))
+                img_array = gray.astype(np.float32) / 255.0
+                tensor = torch.tensor(img_array).unsqueeze(0).unsqueeze(0)
+
+                with torch.no_grad():
+                    reconstructed = ANOMALY_MODEL(tensor)
+                anomaly_error = ((reconstructed - tensor) ** 2).mean().item()
+
+                # 3-tier classification
+                if anomaly_error < ANOMALY_THRESHOLD_NORMAL:
+                    ae_label = "NORMAL"
+                elif anomaly_error < ANOMALY_THRESHOLD_CACAT:
+                    ae_label = "REVIEW"
+                else:
+                    ae_label = "CACAT"
+
+                yolo_says = yolo_count > 0
+
+                # Konsensus 3-tier
+                if yolo_says and ae_label == "CACAT":
+                    status = "CACAT_CONFIRMED"
+                elif not yolo_says and ae_label == "NORMAL":
+                    status = "BAGUS_CONFIRMED"
+                else:
+                    status = "NEED_REVIEW"
+
+
+                results.append({
+                    "frame": frame_idx,
+                    "timestamp_sec": round(frame_idx / fps, 2),
+                    "yolo_count": yolo_count,
+                    "anomaly_error": round(anomaly_error, 5),
+                    "ae_label": ae_label,
+                    "status": status,
+                })
+                sampled += 1
+
+            frame_idx += 1
+
+        cap.release()
+
+        defect_frames = sum(1 for r in results if r["status"] == "CACAT_CONFIRMED")
+        bagus_frames = sum(1 for r in results if r["status"] == "BAGUS_CONFIRMED")
+        review_frames = sampled - defect_frames - bagus_frames
+
+        kesimpulan = (
+            f"📹 {duration_sec:.1f}s video, {sampled} frame dianalisis — "
+            f"CACAT: {defect_frames}, BAGUS: {bagus_frames}, REVIEW: {review_frames}"
+        )
+
+        logger.info(f"[VIDEO] User {payload['username']} — {sampled} frame, defect={defect_frames}")
+
+        return {
+            "status": "sukses",
+            "kesimpulan": kesimpulan,
+            "video_info": {
+                "duration_sec": round(duration_sec, 1),
+                "total_frames": total_frames,
+                "fps": round(fps, 1),
+                "sampled_frames": sampled,
+            },
+            "summary": {
+                "cacat_confirmed": defect_frames,
+                "bagus_confirmed": bagus_frames,
+                "need_review": review_frames,
+                "defect_percentage": round(defect_frames / sampled * 100, 1) if sampled > 0 else 0,
+            },    "thresholds": {
+                "normal": round(ANOMALY_THRESHOLD_NORMAL, 5),
+                "cacat": round(ANOMALY_THRESHOLD_CACAT, 5),
+            },
+            "frames": results[:50],
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error detect_video: {e}")
+        raise HTTPException(500, f"Gagal deteksi video: {e}")
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except Exception:
+                pass
