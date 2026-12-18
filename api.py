@@ -27,7 +27,7 @@ import analisis
 import main
 from agent.agent import jalankan_agent
 from logger_config import setup_logger
-
+from rate_limiter import rate_limiter
 setup_logger()
 logger = logging.getLogger(__name__)
 
@@ -77,10 +77,6 @@ except Exception as e:
 
 app = FastAPI(title="Manufacturing AI API",root_path="/api")
 security = HTTPBearer()
-
-# [DAY 343] store dipisah: /analyze dan /login tidak saling mengunci
-rate_limit_store = {}
-login_rate_limit_store = {}
 
 origins = [
     "http://localhost:3000",
@@ -147,22 +143,24 @@ def require_roles(*roles):
         return payload
     return _checker
 
+def check_rate_limit(key: str, limit: int, window: int = 60):
+    """
+     Cek rate limit — raise 429 + header Retry-After kalau terlampaui.
 
-def cek_rate_limit(key, max_request=5, window_detik=60, store=None):
-    if store is None:
-        store = rate_limit_store
-    sekarang = time.time()
-    riwayat = store.get(key, [])
-    riwayat = [w for w in riwayat if sekarang - w < window_detik]
-
-    if len(riwayat) >= max_request:
-        store[key] = riwayat
-        return False
-
-    riwayat.append(sekarang)
-    store[key] = riwayat
-    return True
-
+    Key format:
+    - "ip:<ip>"         → endpoint anonim (/login, /analyze)
+    - "user:<username>" → endpoint JWT
+    """
+    ok, retry_after = rate_limiter.is_allowed(key, limit=limit, window=window)
+    if not ok:
+        logger.warning(
+            f"Rate limit kena: {key} (limit={limit}/{window}s, retry={retry_after}s)"
+        )
+        raise HTTPException(
+            status_code=429,
+            detail=f"Terlalu banyak request. Coba lagi {retry_after} detik.",
+            headers={"Retry-After": str(retry_after)},
+        )
 
 # ============================================================
 # MODEL — didefinisikan di sini, SEBELUM dipakai di endpoint
@@ -229,13 +227,9 @@ def health():
 
 @app.post("/login")
 async def login(data: LoginRequest, request: Request):
-    # [DAY 343] proteksi brute force: maksimal 10 percobaan / menit / IP
+    # [DAY 366] sliding window: 5/menit per IP
     client_ip = request.client.host
-    if not cek_rate_limit(
-        client_ip, max_request=10, window_detik=60, store=login_rate_limit_store
-    ):
-        logger.warning(f"Login rate limit kena dari {client_ip}")
-        raise HTTPException(429, "Terlalu banyak percobaan login. Coba lagi 1 menit.")
+    check_rate_limit(f"ip:{client_ip}", limit=5, window=60)
 
     conn = db.get_connection()
     try:
@@ -333,10 +327,8 @@ async def get_analyze_from_analisis(request: Request, api_key: str = Depends(ver
     client_ip = request.client.host
     waktu_mulai = time.time()
 
-    # [DAY 343] rate limit di luar try -> HTTPException(429) tidak ikut tertelan
-    if not cek_rate_limit(client_ip):
-        logger.warning(f"Rate limit kena dari {client_ip}")
-        raise HTTPException(429, "Terlalu banyak request. Coba lagi nanti.")
+        # sliding window: 5/menit per IP
+    check_rate_limit(f"ip:{client_ip}", limit=5, window=60)
 
     conn = db.get_connection()
     try:
@@ -504,8 +496,10 @@ async def soft_delete_batch_from_db(batch_id: str, api_key: str = Depends(verify
 
 @app.post("/agent/chat")
 def chat_dengan_agent(data: AgentRequest, payload: dict = Depends(verify_jwt)):
-    logger.info(f"User {payload['username']} bertanya: {data.pertanyaan}")
+    # 10/menit per user — LLM mahal
+    check_rate_limit(f"user:{payload['username']}", limit=10, window=60)
 
+    logger.info(f"User {payload['username']} bertanya: {data.pertanyaan}")
     try:
         
         hasil = jalankan_agent(
@@ -616,6 +610,9 @@ async def detect_objects(file: UploadFile = File(...), payload: dict = Depends(v
 
 @app.post("/detect-defect")
 async def detect_defect(file: UploadFile = File(...), payload: dict = Depends(verify_jwt)):
+    # 20/menit per user
+    check_rate_limit(f"user:{payload['username']}", limit=20, window=60)
+
     try:
         # 1. Baca file gambar
         contents = await file.read()
@@ -661,6 +658,9 @@ async def detect_defect(file: UploadFile = File(...), payload: dict = Depends(ve
 
 @app.post("/detect-anomaly")
 async def detect_anomaly(file: UploadFile = File(...), payload: dict = Depends(verify_jwt)):
+    # 20/menit per user
+    check_rate_limit(f"user:{payload['username']}", limit=20, window=60)
+
     try:
         if ANOMALY_MODEL is None:
             raise HTTPException(500, "Model anomaly tidak tersedia")
@@ -711,9 +711,11 @@ async def detect_anomaly(file: UploadFile = File(...), payload: dict = Depends(v
     except Exception as e:
         logger.error(f"Error detect_anomaly: {e}")
         raise HTTPException(500, f"Gagal deteksi anomali: {e}")
-
 @app.post("/detect-hybrid")
 async def detect_hybrid(file: UploadFile = File(...), payload: dict = Depends(verify_jwt)):
+    #  20/menit per user
+    check_rate_limit(f"user:{payload['username']}", limit=20, window=60)
+
     try:
         if ANOMALY_MODEL is None:
             raise HTTPException(500, "Model anomaly tidak tersedia")
@@ -801,6 +803,9 @@ async def detect_video(file: UploadFile = File(...), payload: dict = Depends(ver
     """
     Upload video -> ekstrak frame (setiap 1 detik) -> hybrid detection per frame -> summary.
     """
+    # [DAY 366] 3/menit per user — video paling mahal
+    check_rate_limit(f"user:{payload['username']}", limit=3, window=60)
+
     temp_path = None
     try:
         if ANOMALY_MODEL is None:
