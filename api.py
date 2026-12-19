@@ -1,6 +1,6 @@
 from fastapi import FastAPI, HTTPException, Request, Header, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse,FileResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
 from typing import Literal
@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 import os
 import time
+import uuid
 import logging
 import cv2
 import numpy as np
@@ -161,7 +162,94 @@ def check_rate_limit(key: str, limit: int, window: int = 60):
             detail=f"Terlalu banyak request. Coba lagi {retry_after} detik.",
             headers={"Retry-After": str(retry_after)},
         )
+def save_image_secure(image_bytes: bytes, ext: str, endpoint: str, username: str, original_filename: str = "") -> str:
+    """
+    Save gambar dengan UUID filename + insert ke image_store.
 
+    Pengganti save gambar fixed-path ('images/hasil_defect.jpg') yang
+    menyebabkan race condition + privacy leak antar user.
+
+    Args:
+        image_bytes: isi gambar (JPEG/PNG bytes)
+        ext: ekstensi dengan titik — misal '.jpg' atau '.png'
+        endpoint: nama endpoint — misal 'detect-defect'
+        username: siapa yang upload — untuk RBAC nanti
+        original_filename: nama asli file dari user (opsional, untuk log)
+
+    Returns:
+        image_id (str, format UUID) — untuk lookup + audit
+    """
+    image_id = str(uuid.uuid4())
+    disk_name = f"{image_id}{ext}"
+    path = f"images/{disk_name}"
+
+    os.makedirs("images", exist_ok=True)
+
+    with open(path, "wb") as f:
+        f.write(image_bytes)
+
+    conn = db.get_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO image_store (image_id, filename, path, endpoint, username) "
+            "VALUES (%s, %s, %s, %s, %s)",
+            (image_id, original_filename or disk_name, path, endpoint, username),
+        )
+        conn.commit()
+        cur.close()
+    finally:
+        conn.close()
+
+    logger.info(f"[IMAGE] saved {image_id} ({endpoint}, user={username})")
+    return image_id
+
+@app.get("/images/{image_id}")
+async def get_image(image_id: str, payload: dict = Depends(verify_jwt)):
+    """
+     Ambil gambar via image_id — JWT + RBAC.
+
+    Aturan akses:
+    - admin, manager: bisa lihat semua gambar
+    - operator: hanya gambar yang dia upload sendiri
+    """
+    # 1. Validasi format UUID — sebelum query DB
+    try:
+        uuid.UUID(image_id)
+    except ValueError:
+        raise HTTPException(400, "Format image_id tidak valid")
+
+    # 2. Lookup ke image_store
+    conn = db.get_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT path, username, filename FROM image_store WHERE image_id = %s",
+            (image_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "Gambar tidak ditemukan")
+        path, owner, filename = row
+    finally:
+        conn.close()
+
+    # 3. RBAC — operator hanya boleh lihat gambar sendiri
+    role = (payload.get("role") or "").lower()
+    if role == "operator" and payload["username"] != owner:
+        logger.warning(
+            f"[IMAGE] Operator {payload['username']} coba akses {image_id} milik {owner}"
+        )
+        raise HTTPException(403, "Akses ditolak — bukan gambar Anda")
+
+    # 4. Cek file masih ada di disk
+    if not os.path.exists(path):
+        logger.error(f"[IMAGE] File hilang di disk: {image_id} → {path}")
+        raise HTTPException(404, "File gambar hilang di disk")
+
+    # 5. Return file
+    logger.info(f"[IMAGE] {payload['username']} ({role}) akses {image_id}")
+    return FileResponse(path, media_type="image/jpeg", filename=filename)
 # ============================================================
 # MODEL — didefinisikan di sini, SEBELUM dipakai di endpoint
 # ============================================================
@@ -591,16 +679,19 @@ async def detect_objects(file: UploadFile = File(...), payload: dict = Depends(v
                 cv2.rectangle(img, (x, y), (x+w, y+h), (0, 255, 0), 2)
                 jumlah_objek += 1
 
-        # 5. Simpan gambar hasil deteksi ke folder images
-        output_path = 'images/hasil_api.jpg'
-        cv2.imwrite(output_path, img)
+                #  Simpan gambar dengan UUID — anti race condition + privacy leak
+        _, buf = cv2.imencode('.jpg', img)
+        image_id = save_image_secure(
+            buf.tobytes(), '.jpg', 'detect-objects',
+            payload['username'], file.filename
+        )
 
         # 6. Return hasil ke Streamlit
         logger.info(f"Deteksi objek selesai: {jumlah_objek} objek oleh {payload['username']}")
         return {
             "status": "sukses",
             "jumlah_objek": jumlah_objek,
-            "gambar_hasil": output_path
+            "image_id": image_id
         }
 
     except Exception as e:
@@ -639,16 +730,21 @@ async def detect_defect(file: UploadFile = File(...), payload: dict = Depends(ve
         else:
             kesimpulan = " PRODUK BAGUS. Tidak ada anomali."
 
-        # 6. Simpan Gambar Hasil Bounding Box
-        output_path = 'images/hasil_defect.jpg'
-        results[0].save(output_path)
+                # 6.Simpan gambar dengan UUID — anti race condition + privacy leak
+                #  Simpan gambar dengan UUID — anti race condition + privacy leak
+        annotated_img = results[0].plot()          # numpy array (BGR)
+        _, buf = cv2.imencode('.jpg', annotated_img)
+        image_id = save_image_secure(
+            buf.tobytes(), '.jpg', 'detect-defect',
+            payload['username'], file.filename
+        )
 
         # 7. Return ke Streamlit
         return {
             "status": "sukses",
             "kesimpulan": kesimpulan,
             "jumlah_terdeteksi": jumlah_terdeteksi,
-            "gambar_hasil": output_path
+            "image_id": image_id
         }
 
     except Exception as e:
@@ -775,6 +871,15 @@ async def detect_hybrid(file: UploadFile = File(...), payload: dict = Depends(ve
 
         logger.info(f"[HYBRID] User {payload['username']} — yolo={yolo_count}, anomaly_error={anomaly_error:.5f}, status={status}")
 
+               # [DAY 367] Simpan gambar bounding box sendiri — fix bug hardcoded
+        image_id = None
+        if yolo_says_defect:
+            annotated_img = yolo_results[0].plot()   # numpy array (BGR)
+            _, buf = cv2.imencode('.jpg', annotated_img)
+            image_id = save_image_secure(
+                buf.tobytes(), '.jpg', 'detect-hybrid',
+                payload['username'], file.filename
+            )
         return {
             "status": status,
             "kesimpulan": kesimpulan,
@@ -789,7 +894,7 @@ async def detect_hybrid(file: UploadFile = File(...), payload: dict = Depends(ve
             "threshold_cacat": round(ANOMALY_THRESHOLD_CACAT, 5),
             "label": ae_label,
             },
-            "gambar_hasil": 'images/hasil_defect.jpg' if yolo_says_defect else None,
+            "image_id": image_id,
             }
 
     except HTTPException:

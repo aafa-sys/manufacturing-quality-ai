@@ -1,6 +1,26 @@
 import streamlit as st
 import requests
 
+
+def fetch_image(image_id: str):
+    """
+     Fetch gambar dari API via image_id — dengan JWT.
+    Return bytes gambar kalau sukses, None kalau gagal.
+    """
+    try:
+        headers = {"Authorization": f"Bearer {st.session_state['token']}"}
+        res = requests.get(
+            f"http://api:8000/images/{image_id}",
+            headers=headers,
+            timeout=30,
+        )
+        if res.status_code == 200:
+            return res.content
+        st.error(f"Gagal ambil gambar: {res.status_code} — {res.text}")
+        return None
+    except Exception as e:
+        st.error(f"Error koneksi fetch gambar: {e}")
+        return None
 # Setup halaman web
 st.set_page_config(page_title="Manufacturing AI", page_icon="🏭", layout="wide")
 
@@ -131,7 +151,9 @@ else:
                         if res.status_code == 200:
                             data = res.json()
                             st.success(f"Berhasil! Menemukan {data['jumlah_objek']} objek.")
-                            st.image(data['gambar_hasil'], caption="Kotak Hijau = Objek", use_container_width=True)
+                            img_bytes = fetch_image(data['image_id'])
+                            if img_bytes:
+                                st.image(img_bytes, caption="Kotak Hijau = Objek", use_container_width=True)
                         else:
                             st.error(f"Gagal: {res.text}")
                     except Exception as e:
@@ -149,7 +171,9 @@ else:
                             data = res.json()
                             st.warning(data['kesimpulan'])
                             st.write(f"Jumlah Objek Terdeteksi: **{data['jumlah_terdeteksi']}**")
-                            st.image(data['gambar_hasil'], caption="Hasil Deteksi YOLO", use_container_width=True)
+                            img_bytes = fetch_image(data['image_id'])
+                            if img_bytes:
+                                st.image(img_bytes, caption="Hasil Deteksi YOLO", use_container_width=True)
                         else:
                             st.error(f"Gagal: {res.text}")
                     except Exception as e:
