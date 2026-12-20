@@ -1,5 +1,6 @@
 import streamlit as st
 import requests
+import io
 
 
 def fetch_image(image_id: str):
@@ -305,6 +306,11 @@ else:
                             if data.get('track_summary'):
                                 st.subheader("Detail Objek Unik (Tracking)")
                                 st.dataframe(data['track_summary'])
+                            if data.get('image_id'):
+                                st.subheader("Best Frame (Tracking)")
+                                img_bytes = fetch_image(data['image_id'])
+                                if img_bytes:
+                                    st.image(io.BytesIO(img_bytes), use_container_width=True)
                             st.subheader("Detail per Frame")
                             frames_display = []
                             for f in data['frames']:

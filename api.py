@@ -934,7 +934,9 @@ async def detect_video(file: UploadFile = File(...), payload: dict = Depends(ver
         #tracking: track_id -> info objek unik
         tracks = {}
 
-
+        best_frame = None
+        best_count = 0
+        best_frame_idx = -1
         results = []
         frame_idx = 0
         sampled = 0
@@ -952,6 +954,12 @@ async def detect_video(file: UploadFile = File(...), payload: dict = Depends(ver
                 track_ids = [int(tid) for tid in boxes.id.tolist()] if boxes.id is not None else []
                 confidences = boxes.conf.tolist() if boxes.id is not None else[]
                 yolo_count = len(boxes)
+
+                  # Simpan frame terbaik — objek terbanyak
+                if yolo_count > best_count:
+                    best_count = yolo_count
+                    best_frame = frame.copy()
+                    best_frame_idx = frame_idx
                             # Autoencoder
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                 gray = cv2.resize(gray, (ANOMALY_IMG_SIZE, ANOMALY_IMG_SIZE))
@@ -1002,10 +1010,31 @@ async def detect_video(file: UploadFile = File(...), payload: dict = Depends(ver
                 sampled += 1
 
             frame_idx += 1
-
         cap.release()
 
+        # Gambar bounding box + track_id + confidence di best frame
+        best_image_id = None
+        if best_frame is not None and best_count > 0:
+            annotated = best_frame.copy()
+            r = yolo_model.track(best_frame, persist=False, verbose=False)
+            boxes = r[0].boxes
+            if boxes.id is not None:
+                ids = boxes.id.tolist()
+                confs = boxes.conf.tolist()
+                for box, tid, conf in zip(boxes.xyxy.tolist(), ids, confs):
+                    x1, y1, x2, y2 = map(int, box[:4])
+                    cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                    label = f"ID #{int(tid)} conf {conf:.2f}"
+                    cv2.putText(annotated, label, (x1, max(y1 - 8, 10)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+            _, buf = cv2.imencode('.jpg', annotated)
+            best_image_id = save_image_secure(
+                buf.tobytes(), '.jpg', 'detect-video',
+                payload['username'], file.filename
+            )
+
         defect_frames = sum(1 for r in results if r["status"] == "CACAT_CONFIRMED")
+
         bagus_frames = sum(1 for r in results if r["status"] == "BAGUS_CONFIRMED")
         review_frames = sampled - defect_frames - bagus_frames
 
@@ -1054,11 +1083,13 @@ async def detect_video(file: UploadFile = File(...), payload: dict = Depends(ver
                 "defect_percentage": round(defect_frames / sampled * 100, 1) if sampled > 0 else 0,
                 "unique_objects": unique_objects,
                 "unique_defect_objects": unique_defect_objects,
+                },
                 "track_summary": track_summary,
-            },    "thresholds": {
+                "image_id": best_image_id,
+                "thresholds": {
                 "normal": round(ANOMALY_THRESHOLD_NORMAL, 5),
                 "cacat": round(ANOMALY_THRESHOLD_CACAT, 5),
-            },
+                },
             "frames": results[:50],
         }
 
