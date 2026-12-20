@@ -290,7 +290,6 @@ else:
                             data = res.json()
                             st.success(f"**{data['kesimpulan']}**")
 
-                            # 5 kolom — tambah REVIEW
                             col1, col2, col3, col4, col5 = st.columns(5)
                             col1.metric("Durasi", f"{data['video_info']['duration_sec']}s")
                             col2.metric("Frame", data['video_info']['sampled_frames'])
@@ -298,8 +297,19 @@ else:
                             col4.metric("REVIEW", data['summary']['need_review'])
                             col5.metric("% Cacat", f"{data['summary']['defect_percentage']}%")
 
+                            #  Tracking — objek unik
+                            st.markdown("**Tracking (objek unik):**")
+                            col_u1, col_u2 = st.columns(2)
+                            col_u1.metric("Objek Unik", data['summary'].get('unique_objects', 0))
+                            col_u2.metric("Objek Cacat Unik", data['summary'].get('unique_defect_objects', 0))
                             st.subheader("Detail per Frame")
-                            st.dataframe(data['frames'])
+                            frames_display = []
+                            for f in data['frames']:
+                                f_copy = dict(f)
+                                if 'track_ids' in f_copy:
+                                    f_copy['track_ids'] = ', '.join(map(str, f_copy['track_ids'])) or '-'
+                                frames_display.append(f_copy)
+                            st.dataframe(frames_display)
                         else:
                             st.error(f"Gagal: {res.text}")
                     except Exception as e:

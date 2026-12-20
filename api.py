@@ -931,6 +931,9 @@ async def detect_video(file: UploadFile = File(...), payload: dict = Depends(ver
 
         sample_interval = max(1, int(fps))
         yolo_model = YOLO('models/model_pabrik.pt')
+        #tracking: track_id -> info objek unik
+        tracks = {}
+
 
         results = []
         frame_idx = 0
@@ -943,8 +946,11 @@ async def detect_video(file: UploadFile = File(...), payload: dict = Depends(ver
 
             if frame_idx % sample_interval == 0:
                 # YOLO
-                yolo_results = yolo_model(frame, verbose=False)
-                yolo_count = len(yolo_results[0].boxes)
+                #YOLO tracking — persist=True biar ID konsisten antar frame
+                yolo_results = yolo_model.track(frame, persist=True, verbose=False)
+                boxes = yolo_results[0].boxes
+                track_ids = [int(tid) for tid in boxes.id.tolist()] if boxes.id is not None else []
+                yolo_count = len(boxes)
                             # Autoencoder
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                 gray = cv2.resize(gray, (ANOMALY_IMG_SIZE, ANOMALY_IMG_SIZE))
@@ -965,7 +971,7 @@ async def detect_video(file: UploadFile = File(...), payload: dict = Depends(ver
 
                 yolo_says = yolo_count > 0
 
-                # Konsensus 3-tier
+                                # Konsensus 3-tier
                 if yolo_says and ae_label == "CACAT":
                     status = "CACAT_CONFIRMED"
                 elif not yolo_says and ae_label == "NORMAL":
@@ -973,11 +979,19 @@ async def detect_video(file: UploadFile = File(...), payload: dict = Depends(ver
                 else:
                     status = "NEED_REVIEW"
 
+                #  Record track status untuk objek unik
+                for tid in track_ids:
+                    if tid not in tracks:
+                        tracks[tid] = {"frames": [], "ever_defect": False}
+                    tracks[tid]["frames"].append(frame_idx)
+                    if status == "CACAT_CONFIRMED":
+                        tracks[tid]["ever_defect"] = True
 
                 results.append({
                     "frame": frame_idx,
                     "timestamp_sec": round(frame_idx / fps, 2),
                     "yolo_count": yolo_count,
+                    "track_ids": track_ids,
                     "anomaly_error": round(anomaly_error, 5),
                     "ae_label": ae_label,
                     "status": status,
@@ -992,9 +1006,13 @@ async def detect_video(file: UploadFile = File(...), payload: dict = Depends(ver
         bagus_frames = sum(1 for r in results if r["status"] == "BAGUS_CONFIRMED")
         review_frames = sampled - defect_frames - bagus_frames
 
+        unique_objects = len(tracks)
+        unique_defect_objects = sum(1 for t in tracks.values() if t["ever_defect"])
+
         kesimpulan = (
             f"📹 {duration_sec:.1f}s video, {sampled} frame dianalisis — "
-            f"CACAT: {defect_frames}, BAGUS: {bagus_frames}, REVIEW: {review_frames}"
+            f"CACAT: {defect_frames} frame ({unique_defect_objects} objek unik), "
+            f"BAGUS: {bagus_frames}, REVIEW: {review_frames}"
         )
 
         logger.info(f"[VIDEO] User {payload['username']} — {sampled} frame, defect={defect_frames}")
@@ -1013,6 +1031,8 @@ async def detect_video(file: UploadFile = File(...), payload: dict = Depends(ver
                 "bagus_confirmed": bagus_frames,
                 "need_review": review_frames,
                 "defect_percentage": round(defect_frames / sampled * 100, 1) if sampled > 0 else 0,
+                "unique_objects": unique_objects,
+                "unique_defect_objects": unique_defect_objects,
             },    "thresholds": {
                 "normal": round(ANOMALY_THRESHOLD_NORMAL, 5),
                 "cacat": round(ANOMALY_THRESHOLD_CACAT, 5),
