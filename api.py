@@ -950,6 +950,7 @@ async def detect_video(file: UploadFile = File(...), payload: dict = Depends(ver
                 yolo_results = yolo_model.track(frame, persist=True, verbose=False)
                 boxes = yolo_results[0].boxes
                 track_ids = [int(tid) for tid in boxes.id.tolist()] if boxes.id is not None else []
+                confidences = boxes.conf.tolist() if boxes.id is not None else[]
                 yolo_count = len(boxes)
                             # Autoencoder
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -980,10 +981,11 @@ async def detect_video(file: UploadFile = File(...), payload: dict = Depends(ver
                     status = "NEED_REVIEW"
 
                 #  Record track status untuk objek unik
-                for tid in track_ids:
+                for i, tid in enumerate(track_ids):
                     if tid not in tracks:
-                        tracks[tid] = {"frames": [], "ever_defect": False}
+                        tracks[tid] = {"frames": [], "ever_defect": False, "confidences": []}
                     tracks[tid]["frames"].append(frame_idx)
+                    tracks[tid]["confidences"].append(round(float(confidences[i]), 3))
                     if status == "CACAT_CONFIRMED":
                         tracks[tid]["ever_defect"] = True
 
@@ -992,6 +994,7 @@ async def detect_video(file: UploadFile = File(...), payload: dict = Depends(ver
                     "timestamp_sec": round(frame_idx / fps, 2),
                     "yolo_count": yolo_count,
                     "track_ids": track_ids,
+                    "confidences": [round(c, 3) for c in confidences],
                     "anomaly_error": round(anomaly_error, 5),
                     "ae_label": ae_label,
                     "status": status,
@@ -1008,6 +1011,24 @@ async def detect_video(file: UploadFile = File(...), payload: dict = Depends(ver
 
         unique_objects = len(tracks)
         unique_defect_objects = sum(1 for t in tracks.values() if t["ever_defect"])
+
+       #  Track summary — statistik per objek unik
+        track_summary = []
+        for tid, info in sorted(tracks.items()):
+            frames = info["frames"]
+            confs = info.get("confidences", [])
+            if not frames:
+                continue
+            track_summary.append({
+                "track_id": tid,
+                "frames_seen": len(frames),
+                "first_frame": frames[0],
+                "last_frame": frames[-1],
+                "duration_sec": round((frames[-1] - frames[0]) / fps, 2) if fps > 0 else 0,
+                "avg_confidence": round(sum(confs) / len(confs), 3) if confs else 0,
+                "min_confidence": round(min(confs), 3) if confs else 0,
+                "ever_defect": info["ever_defect"],
+            })
 
         kesimpulan = (
             f"📹 {duration_sec:.1f}s video, {sampled} frame dianalisis — "
@@ -1033,6 +1054,7 @@ async def detect_video(file: UploadFile = File(...), payload: dict = Depends(ver
                 "defect_percentage": round(defect_frames / sampled * 100, 1) if sampled > 0 else 0,
                 "unique_objects": unique_objects,
                 "unique_defect_objects": unique_defect_objects,
+                "track_summary": track_summary,
             },    "thresholds": {
                 "normal": round(ANOMALY_THRESHOLD_NORMAL, 5),
                 "cacat": round(ANOMALY_THRESHOLD_CACAT, 5),

@@ -302,6 +302,9 @@ else:
                             col_u1, col_u2 = st.columns(2)
                             col_u1.metric("Objek Unik", data['summary'].get('unique_objects', 0))
                             col_u2.metric("Objek Cacat Unik", data['summary'].get('unique_defect_objects', 0))
+                            if data.get('track_summary'):
+                                st.subheader("Detail Objek Unik (Tracking)")
+                                st.dataframe(data['track_summary'])
                             st.subheader("Detail per Frame")
                             frames_display = []
                             for f in data['frames']:
