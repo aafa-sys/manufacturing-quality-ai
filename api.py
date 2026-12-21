@@ -22,6 +22,8 @@ from config import get_secret
 from ultralytics import YOLO
 import torch
 import torch.nn as nn
+from threading import Thread, Lock
+import base64
 
 import db
 import analisis
@@ -41,6 +43,16 @@ ANOMALY_IMG_SIZE = 128
 ANOMALY_THRESHOLD_NORMAL = 0.01768    #  = NORMAL
 ANOMALY_THRESHOLD_CACAT = 0.02968     # = CACAT
 
+#  Stream state — real-time video stream
+_stream_state = {
+    "frame": None,           # numpy array — frame terkini (sudah di-annotate)
+    "detections": [],        # list — detections di frame terkini
+    "running": False,        # bool — thread jalan atau tidak
+    "thread": None,          # Thread — handle background thread
+    "lock": Lock(),          # Lock — thread safety
+    "video_path": None,      # str — path video yang di-stream
+    "frame_count": 0,        # int — berapa frame diproses
+}
 
 
 class Autoencoder(nn.Module):
@@ -203,6 +215,147 @@ def save_image_secure(image_bytes: bytes, ext: str, endpoint: str, username: str
 
     logger.info(f"[IMAGE] saved {image_id} ({endpoint}, user={username})")
     return image_id
+
+def _stream_worker(video_path: str, yolo_model, username: str):
+    """
+     Background worker — baca video, proses YOLO + AE, update state.
+    Jalan di thread — loop sampai _stream_state["running"] = False.
+    """
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        logger.error(f"[STREAM] Gagal buka video: {video_path}")
+        _stream_state["running"] = False
+        return
+
+    logger.info(f"[STREAM] Worker mulai — {video_path} (user={username})")
+
+    while _stream_state["running"]:
+        ret, frame = cap.read()
+        if not ret:
+            # Video habis — loop kembali ke awal
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            continue
+
+        # YOLO track
+        yolo_results = yolo_model.track(frame, persist=True, verbose=False)
+        boxes = yolo_results[0].boxes
+        yolo_count = len(boxes)
+        ids = boxes.id.tolist() if boxes.id is not None else []
+        confs = boxes.conf.tolist() if boxes.id is not None else []
+
+        # Autoencoder
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        gray = cv2.resize(gray, (ANOMALY_IMG_SIZE, ANOMALY_IMG_SIZE))
+        img_array = gray.astype(np.float32) / 255.0
+        tensor = torch.tensor(img_array).unsqueeze(0).unsqueeze(0)
+        with torch.no_grad():
+            reconstructed = ANOMALY_MODEL(tensor)
+        anomaly_error = ((reconstructed - tensor) ** 2).mean().item()
+
+        if anomaly_error < ANOMALY_THRESHOLD_NORMAL:
+            ae_label = "NORMAL"
+        elif anomaly_error < ANOMALY_THRESHOLD_CACAT:
+            ae_label = "REVIEW"
+        else:
+            ae_label = "CACAT"
+
+        # Annotate frame
+        annotated = frame.copy()
+        detections = []
+        if boxes.id is not None:
+            for box, tid, conf in zip(boxes.xyxy.tolist(), ids, confs):
+                x1, y1, x2, y2 = map(int, box[:4])
+                cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                label = f"ID #{int(tid)} conf {conf:.2f}"
+                cv2.putText(annotated, label, (x1, max(y1 - 8, 10)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+                detections.append({
+                    "track_id": int(tid),
+                    "confidence": round(float(conf), 3),
+                    "bbox": [x1, y1, x2, y2],
+                })
+
+        # Update state (dengan lock)
+        with _stream_state["lock"]:
+            _stream_state["frame"] = annotated
+            _stream_state["detections"] = detections
+            _stream_state["anomaly"] = {
+                "error": round(anomaly_error,5),
+                "label": ae_label
+            }
+            _stream_state["frame_count"] += 1
+
+        time.sleep(0.3)  # simulasi ~3 FPS (YOLO + AE lambat)
+
+    cap.release()
+    logger.info(f"[STREAM] Worker berhenti (user={username})")
+
+class StreamStartRequest(BaseModel):
+    video_path: str = "test_defect.mp4"
+
+
+@app.post("/stream/start")
+async def stream_start(data: StreamStartRequest, payload: dict = Depends(verify_jwt)):
+    """[DAY 371] Mulai real-time stream dari video file."""
+    if _stream_state["running"]:
+        raise HTTPException(400, "Stream sudah jalan — stop dulu")
+
+    if not os.path.exists(data.video_path):
+        raise HTTPException(404, f"Video tidak ditemukan: {data.video_path}")
+
+    yolo_model = YOLO('models/model_pabrik.pt')
+    _stream_state["running"] = True
+    _stream_state["video_path"] = data.video_path
+    _stream_state["frame_count"] = 0
+    _stream_state["frame"] = None
+    _stream_state["detections"] = []
+
+    thread = Thread(
+        target=_stream_worker,
+        args=(data.video_path, yolo_model, payload['username']),
+        daemon=True,
+    )
+    _stream_state["thread"] = thread
+    thread.start()
+
+    logger.info(f"[STREAM] Started by {payload['username']} — {data.video_path}")
+    return {"status": "started", "video_path": data.video_path}
+
+
+@app.get("/stream/frame")
+async def stream_frame(payload: dict = Depends(verify_jwt)):
+    """[DAY 371] Ambil frame terkini dari stream."""
+    with _stream_state["lock"]:
+        frame = _stream_state["frame"]
+        detections = _stream_state["detections"]
+        frame_count = _stream_state["frame_count"]
+
+    if frame is None:
+        return {"status": "waiting", "message": "Frame belum tersedia — tunggu worker"}
+
+    _, buf = cv2.imencode('.jpg', frame)
+    frame_b64 = base64.b64encode(buf.tobytes()).decode('utf-8')
+
+    return {
+        "status": "ok",
+        "frame_b64": frame_b64,
+        "detections": detections,
+        "anomaly": _stream_state.get("anomaly"),
+        "frame_count": frame_count,
+        "running": _stream_state["running"],
+    }
+
+
+@app.post("/stream/stop")
+async def stream_stop(payload: dict = Depends(verify_jwt)):
+    """[DAY 371] Stop real-time stream."""
+    if not _stream_state["running"]:
+        raise HTTPException(400, "Stream tidak jalan")
+
+    _stream_state["running"] = False
+    logger.info(f"[STREAM] Stopped by {payload['username']}")
+    return {"status": "stopped"}
+                
 
 @app.get("/images/{image_id}")
 async def get_image(image_id: str, payload: dict = Depends(verify_jwt)):

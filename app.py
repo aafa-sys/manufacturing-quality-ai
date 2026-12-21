@@ -1,6 +1,7 @@
 import streamlit as st
 import requests
 import io
+import base64
 
 
 def fetch_image(image_id: str):
@@ -72,11 +73,12 @@ if "token" not in st.session_state:
     st.warning("Silakan login terlebih dahulu di sidebar kiri.")
 else:
     # 4 TAB
-    tab1, tab2, tab3, tab4 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5 = st.tabs([
         "💬 Chat AI (Database)",
         "📸 Vision AI (Gambar)",
         "🔍 Anomaly Detection",
-        "📹 Video Detection"
+        "📹 Video Detection",
+        "Live Stream"
     ])
 
     # ==========================================
@@ -323,3 +325,81 @@ else:
                             st.error(f"Gagal: {res.text}")
                     except Exception as e:
                         st.error(f"Error koneksi: {e}")
+
+    
+    # ==========================================
+    # TAB 5: LIVE STREAM 
+    # ==========================================
+    with tab5:
+        st.subheader("Live Stream (Real-Time)")
+        st.write("Stream video secara real-time — YOLO + Autoencoder.")
+
+        if "stream_running" not in st.session_state:
+            st.session_state["stream_running"] = False
+
+        headers = {"Authorization": f"Bearer {st.session_state['token']}"}
+
+        col_a, col_b = st.columns(2)
+        with col_a:
+            if st.button("Start Stream", disabled=st.session_state["stream_running"]):
+                try:
+                    body = {"video_path": "test_defect.mp4"}
+                    res = requests.post(
+                        "http://api:8000/stream/start",
+                        json=body,
+                        headers=headers,
+                        timeout=30,
+                    )
+                    if res.status_code == 200:
+                        st.session_state["stream_running"] = True
+                        st.rerun()
+                    else:
+                        st.error(f"Gagal start: {res.text}")
+                except Exception as e:
+                    st.error(f"Error start stream: {e}")
+
+        with col_b:
+            if st.button("Stop Stream", disabled=not st.session_state["stream_running"]):
+                try:
+                    res = requests.post(
+                        "http://api:8000/stream/stop",
+                        headers=headers,
+                        timeout=30,
+                    )
+                    st.session_state["stream_running"] = False
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Error stop stream: {e}")
+
+        if st.session_state["stream_running"]:
+            @st.fragment(run_every="1s")
+            def live_view():
+                try:
+                    res = requests.get(
+                        "http://api:8000/stream/frame",
+                        headers={"Authorization": f"Bearer {st.session_state['token']}"},
+                        timeout=10,
+                    )
+                    if res.status_code != 200:
+                        st.warning(f"Stream error: {res.status_code}")
+                        return
+                    data = res.json()
+                    if data.get("status") != "ok":
+                        st.info("Menunggu frame dari worker...")
+                        return
+
+                    frame_bytes = base64.b64decode(data["frame_b64"])
+                    st.image(io.BytesIO(frame_bytes), use_container_width=True)
+
+                    col1, col2, col3 = st.columns(3)
+                    col1.metric("Frame ke-", data["frame_count"])
+                    col2.metric("Objek Terdeteksi", len(data["detections"]))
+                    anomaly = data.get("anomaly", {})
+                    col3.metric("AE", anomaly.get("label", "-"))
+
+                    if data["detections"]:
+                        st.dataframe(data["detections"])
+                except Exception as e:
+                    st.error(f"Error live view: {e}")
+
+            live_view()
