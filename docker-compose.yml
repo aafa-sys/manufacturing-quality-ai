@@ -79,6 +79,38 @@ services:
       retries: 5
       start_period: 5s
 
+    # ------------------------------------------------------------
+  # 3b. MEDIAMTX — RTSP server [DAY 372]
+  # ------------------------------------------------------------
+  mediamtx:
+    image: bluenviron/mediamtx:latest
+    container_name: manufacturing-mediamtx
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8554:8554"
+    networks:
+      - backend_net
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8554 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    # ------------------------------------------------------------
+  # 3c. STREAM PUBLISHER — FFmpeg publish video ke RTSP 
+  # ------------------------------------------------------------
+  stream-publisher:
+    image: manufacturing_ai-api
+    container_name: manufacturing-stream-publisher
+    restart: unless-stopped
+    command: sh -c "sleep 5 && ffmpeg -re -stream_loop -1 -i test_defect.mp4 -c copy -f rtsp -rtsp_transport tcp rtsp://mediamtx:8554/stream"
+    volumes:
+      - .:/app
+    depends_on:
+      - mediamtx
+    networks:
+      - backend_net
+
   # ------------------------------------------------------------
   # 4. FASTAPI (jembatan frontend & backend)
   # ------------------------------------------------------------
@@ -100,6 +132,7 @@ services:
       - AGENT_WRITER_USER=${AGENT_WRITER_USER}
       - JWT_EXPIRE_HOURS=${JWT_EXPIRE_HOURS}
       - PYTHONUNBUFFERED=1
+      - OPENCV_FFMPEG_CAPTURE_OPTIONS=rtsp_transport;tcp
 
     secrets:
       - db_password

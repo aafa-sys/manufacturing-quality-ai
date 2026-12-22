@@ -327,8 +327,8 @@ else:
                         st.error(f"Error koneksi: {e}")
 
     
-    # ==========================================
-    # TAB 5: LIVE STREAM 
+        # ==========================================
+    # TAB 5: LIVE STREAM
     # ==========================================
     with tab5:
         st.subheader("Live Stream (Real-Time)")
@@ -343,7 +343,7 @@ else:
         with col_a:
             if st.button("Start Stream", disabled=st.session_state["stream_running"]):
                 try:
-                    body = {"video_path": "test_defect.mp4"}
+                    body = {"video_path": "rtsp://mediamtx:8554/stream"}
                     res = requests.post(
                         "http://api:8000/stream/start",
                         json=body,
@@ -384,6 +384,14 @@ else:
                         st.warning(f"Stream error: {res.status_code}")
                         return
                     data = res.json()
+
+                    # [DAY 372] Auto-reset kalau API tidak running
+                    if data.get("running") is False:
+                        st.session_state["stream_running"] = False
+                        
+                        st.rerun(scope="app")
+                        return
+
                     if data.get("status") != "ok":
                         st.info("Menunggu frame dari worker...")
                         return

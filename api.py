@@ -292,24 +292,32 @@ def _stream_worker(video_path: str, yolo_model, username: str):
 
 class StreamStartRequest(BaseModel):
     video_path: str = "test_defect.mp4"
-
-
 @app.post("/stream/start")
 async def stream_start(data: StreamStartRequest, payload: dict = Depends(verify_jwt)):
-    """[DAY 371] Mulai real-time stream dari video file."""
+    """[DAY 371] Mulai real-time stream dari video file atau RTSP."""
     if _stream_state["running"]:
         raise HTTPException(400, "Stream sudah jalan — stop dulu")
 
-    if not os.path.exists(data.video_path):
+    # RTSP URL — skip file check
+    is_rtsp = data.video_path.startswith("rtsp://")
+    # RTSP URL — skip file check
+    is_rtsp = data.video_path.startswith("rtsp://")
+    if not is_rtsp and not os.path.exists(data.video_path):
         raise HTTPException(404, f"Video tidak ditemukan: {data.video_path}")
+   
 
+    # Load YOLO model
     yolo_model = YOLO('models/model_pabrik.pt')
+
+    # Set state — sebelum thread start
     _stream_state["running"] = True
     _stream_state["video_path"] = data.video_path
     _stream_state["frame_count"] = 0
     _stream_state["frame"] = None
     _stream_state["detections"] = []
+    _stream_state["anomaly"] = None
 
+    # Start thread
     thread = Thread(
         target=_stream_worker,
         args=(data.video_path, yolo_model, payload['username']),
@@ -329,9 +337,12 @@ async def stream_frame(payload: dict = Depends(verify_jwt)):
         frame = _stream_state["frame"]
         detections = _stream_state["detections"]
         frame_count = _stream_state["frame_count"]
-
     if frame is None:
-        return {"status": "waiting", "message": "Frame belum tersedia — tunggu worker"}
+        return {
+            "status": "waiting",
+            "message": "Frame belum tersedia — tunggu worker",
+            "running": _stream_state["running"],
+        }
 
     _, buf = cv2.imencode('.jpg', frame)
     frame_b64 = base64.b64encode(buf.tobytes()).decode('utf-8')

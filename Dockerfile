@@ -4,8 +4,8 @@ FROM python:3.11-slim
 # 2. Bikin folder kerja di dalam Linux
 WORKDIR /app
 
-# Install library sistem untuk OpenCV
-RUN apt-get update && apt-get install -y libgl1 libglib2.0-0
+# Install library sistem untuk OpenCV FFmpg (RTSP)
+RUN apt-get update && apt-get install -y libgl1 libglib2.0-0 ffmpeg
 
 # 3. Copy daftar belanjaan (requirements) ke dalam kardus
 COPY requirements.txt .
