@@ -339,11 +339,19 @@ else:
 
         headers = {"Authorization": f"Bearer {st.session_state['token']}"}
 
+                #  Input RTSP URL — untuk pitching
+        video_source = st.text_input(
+            "Video Source (RTSP URL atau file)",
+            value="rtsp://mediamtx:8554/stream",
+            key="video_source_input",
+            help="File: test_defect.mp4 | RTSP: rtsp://user:pass@ip:554/stream"
+        )
+
         col_a, col_b = st.columns(2)
         with col_a:
             if st.button("Start Stream", disabled=st.session_state["stream_running"]):
                 try:
-                    body = {"video_path": "rtsp://mediamtx:8554/stream"}
+                    body = {"video_path": video_source}
                     res = requests.post(
                         "http://api:8000/stream/start",
                         json=body,
@@ -357,7 +365,6 @@ else:
                         st.error(f"Gagal start: {res.text}")
                 except Exception as e:
                     st.error(f"Error start stream: {e}")
-
         with col_b:
             if st.button("Stop Stream", disabled=not st.session_state["stream_running"]):
                 try:
@@ -370,6 +377,16 @@ else:
                     st.rerun()
                 except Exception as e:
                     st.error(f"Error stop stream: {e}")
+
+                # Badge LIVE + timestamp
+        if st.session_state["stream_running"]:
+            from datetime import datetime
+            st.markdown("---")
+            col_live, col_time = st.columns([1, 3])
+            with col_live:
+                st.markdown("🔴 **● LIVE** — streaming")
+            with col_time:
+                st.caption(f"Stream active — {datetime.now().strftime('%H:%M:%S')}")
 
         if st.session_state["stream_running"]:
             @st.fragment(run_every="1s")
