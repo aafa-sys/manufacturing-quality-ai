@@ -316,6 +316,7 @@ async def stream_start(data: StreamStartRequest, payload: dict = Depends(verify_
     _stream_state["frame"] = None
     _stream_state["detections"] = []
     _stream_state["anomaly"] = None
+    _stream_state["t_start"] = time.time()   #untuk hitung FPS
 
     # Start thread
     thread = Thread(
@@ -336,16 +337,21 @@ async def stream_frame(payload: dict = Depends(verify_jwt)):
     with _stream_state["lock"]:
         frame = _stream_state["frame"]
         detections = _stream_state["detections"]
-        frame_count = _stream_state["frame_count"]
+        frame_count = _stream_state["frame_count"]  
     if frame is None:
         return {
             "status": "waiting",
             "message": "Frame belum tersedia — tunggu worker",
             "running": _stream_state["running"],
+            "fps": 0.0,
+            "timestamp": time.time(),
         }
-
     _, buf = cv2.imencode('.jpg', frame)
     frame_b64 = base64.b64encode(buf.tobytes()).decode('utf-8')
+        
+    t_start = _stream_state.get("t_start") or time.time()
+    elapsed = time.time() - t_start
+    fps = round(frame_count / elapsed, 2) if elapsed > 0 else 0.0
 
     return {
         "status": "ok",
@@ -353,6 +359,8 @@ async def stream_frame(payload: dict = Depends(verify_jwt)):
         "detections": detections,
         "anomaly": _stream_state.get("anomaly"),
         "frame_count": frame_count,
+        "fps": fps,
+        "timestamp": time.time(),
         "running": _stream_state["running"],
     }
 

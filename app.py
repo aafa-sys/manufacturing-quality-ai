@@ -2,6 +2,28 @@ import streamlit as st
 import requests
 import io
 import base64
+import plotly.graph_objects as go
+
+# css untuk pulshing live badge
+PULSING_CSS = """
+<style>
+@keyframes pulse {
+    0%   { opacity: 1; }
+    50%  { opacity: 0.3; }
+    100% { opacity: 1; }
+}
+.live-badge {
+    display: inline-block;
+    color: #EF553B;
+    font-weight: bold;
+    padding: 4px 12px;
+    border-radius: 6px;
+    background: rgba(239, 85, 59, 0.15);
+    border: 1px solid #EF553B;
+    animation: pulse 1.2s ease-in-out infinite;
+}
+</style>
+"""
 
 
 def fetch_image(image_id: str):
@@ -360,6 +382,12 @@ else:
                     )
                     if res.status_code == 200:
                         st.session_state["stream_running"] = True
+                        st.session_state["stream_history"] = {
+                            "fps": [],
+                            "detections": [],
+                            "timestamps": [],
+                            "anomaly_labels": [],
+    }
                         st.rerun()
                     else:
                         st.error(f"Gagal start: {res.text}")
@@ -383,14 +411,15 @@ else:
             from datetime import datetime
             st.markdown("---")
             col_live, col_time = st.columns([1, 3])
-            with col_live:
-                st.markdown("🔴 **● LIVE** — streaming")
-            with col_time:
-                st.caption(f"Stream active — {datetime.now().strftime('%H:%M:%S')}")
-
+            st.markdown(PULSING_CSS, unsafe_allow_html=True)
+            st.markdown(
+                '<span class="live-badge">● LIVE — streaming</span>',
+                unsafe_allow_html=True
+)
         if st.session_state["stream_running"]:
             @st.fragment(run_every="1s")
             def live_view():
+                from datetime import datetime
                 try:
                     res = requests.get(
                         "http://api:8000/stream/frame",
@@ -402,7 +431,7 @@ else:
                         return
                     data = res.json()
 
-                    # [DAY 372] Auto-reset kalau API tidak running
+                    #  Auto-reset kalau API tidak running
                     if data.get("running") is False:
                         st.session_state["stream_running"] = False
                         
@@ -413,6 +442,32 @@ else:
                         st.info("Menunggu frame dari worker...")
                         return
 
+                    #  Append history — max 60 titik
+                    hist = st.session_state.setdefault("stream_history", {
+                           "fps": [], "detections": [], "timestamps": [], "anomaly_labels": []
+                              })
+                    MAX_POINTS = 60
+
+                    hist["fps"].append(data.get("fps", 0))
+                    hist["detections"].append(len(data.get("detections", [])))
+                    hist["timestamps"].append(data.get("timestamp", 0))
+                    anomaly_label = (data.get("anomaly") or {}).get("label", "-")
+                    hist["anomaly_labels"].append(anomaly_label)
+
+                    #  Mapping tier → warna
+                    TIER_COLORS = {
+                    "NORMAL": "#00CC96",
+                    "REVIEW": "#FFA15A",
+                    "CACAT":  "#EF553B",
+                    "-":      "#888888",
+                     }
+
+                    for k in hist:
+                        if len(hist[k]) > MAX_POINTS:
+                           hist[k] = hist[k][-MAX_POINTS:]
+
+                    st.session_state["stream_history"] = hist
+
                     frame_bytes = base64.b64decode(data["frame_b64"])
                     st.image(io.BytesIO(frame_bytes), use_container_width=True)
 
@@ -421,6 +476,95 @@ else:
                     col2.metric("Objek Terdeteksi", len(data["detections"]))
                     anomaly = data.get("anomaly", {})
                     col3.metric("AE", anomaly.get("label", "-"))
+
+
+                                        #  Summary card — total & distribusi
+                    if len(hist["fps"]) >= 2:
+                        st.markdown("---")
+                        st.markdown("**📊 Ringkasan Sesi**")
+
+                        total_frames = len(hist["fps"])
+                        total_cacat = sum(hist["detections"])
+                        avg_cacat = total_cacat / total_frames if total_frames > 0 else 0
+
+                        # Hitung distribusi tier
+                        tier_counts = {"NORMAL": 0, "REVIEW": 0, "CACAT": 0, "-": 0}
+                        for lbl in hist["anomaly_labels"]:
+                            tier_counts[lbl] = tier_counts.get(lbl, 0) + 1
+
+                        c1, c2, c3 = st.columns(3)
+                        c1.metric("Total Frame Diproses", total_frames)
+                        c2.metric("Total Area Cacat", total_cacat)
+                        c3.metric("Rata-rata Cacat/Frame", f"{avg_cacat:.2f}")
+
+                        # Distribusi tier
+                        t1, t2, t3 = st.columns(3)
+                        t1.metric("🟢 NORMAL", tier_counts["NORMAL"])
+                        t2.metric("🟡 REVIEW", tier_counts["REVIEW"])
+                        t3.metric("🔴 CACAT", tier_counts["CACAT"])
+
+
+                    #  Chart FPS — Plotly
+                    if len(hist["fps"]) >= 2:
+                        
+                        x_labels = [datetime.fromtimestamp(t).strftime("%H:%M:%S") for t in hist["timestamps"]]
+    
+                        fig_fps = go.Figure()
+                        fig_fps.add_trace(go.Scatter(
+                            x=x_labels,
+                            y=hist["fps"],
+                            mode="lines+markers",
+                            name="FPS",
+                            line=dict(color="#00CC96", width=2),
+                            marker=dict(size=6),
+                            hovertemplate="<b>%{x}</b><br>FPS: %{y:.2f}<extra></extra>",
+                            ))
+                        fig_fps.update_layout(
+                        title="FPS Live (2–3 detik terakhir)",
+                        xaxis_title="Waktu",
+                        yaxis_title="FPS",
+                        height=250,
+                        margin=dict(l=20, r=20, t=40, b=40),
+                        hovermode="x unified",
+                         )
+                        st.plotly_chart(fig_fps, use_container_width=True)
+                    else:
+                        st.caption("Menunggu data FPS (min 2 titik)...")
+
+
+                    #  Chart Detections — Plotly
+                    if len(hist["detections"]) >= 2:
+                        
+                        x_labels = [datetime.fromtimestamp(t).strftime("%H:%M:%S") for t in hist["timestamps"]]
+
+                        fig_det = go.Figure()
+                        point_colors = [TIER_COLORS.get(lbl, "#888888") for lbl in hist["anomaly_labels"]]
+                        fig_det = go.Figure()
+                        fig_det.add_trace(go.Scatter(
+                            x=x_labels,
+                            y=hist["detections"],
+                            mode="lines+markers",
+                            name="Detections",
+                            line=dict(color="#EF553B", width=2, dash="dot"),
+                            marker=dict(
+                                size=10,
+                                color=point_colors,
+                                line=dict(width=1, color="white"),
+                                ),
+                            customdata=hist["anomaly_labels"],
+                            hovertemplate="<b>%{x}</b><br>Cacat: %{y}<br>Tier: %{customdata}<extra></extra>",
+                            ))
+                        fig_det.update_layout(
+                            title="Detections Live",
+                            xaxis_title="Waktu",
+                            yaxis_title="Jumlah Objek",
+                            height=250,
+                            margin=dict(l=20, r=20, t=40, b=40),
+                            hovermode="x unified",
+                        )
+                        st.plotly_chart(fig_det, use_container_width=True)
+                    else:
+                        st.caption("Menunggu data detections (min 2 titik)...")
 
                     if data["detections"]:
                         st.dataframe(data["detections"])
