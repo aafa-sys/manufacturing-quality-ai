@@ -1,42 +1,94 @@
 MANUFACTURING QUALITY AI
 
-Sistem analisis kualitas produksi otomatis yang mengintegrasikan PostgreSQL, Google Gemini, dan Decision Layer untuk mendeteksi batch bermasalah pada lini manufaktur. Kini dilengkapi dengan arsitektur container dan sistem AI Agent cerdas.
+Sistem analisis kualitas produksi otomatis untuk industri manufaktur. Menggabungkan AI Agent (Gemini), PostgreSQL, Decision Layer, dan Computer Vision (YOLO + Autoencoder) untuk deteksi cacat real-time. Dilengkapi arsitektur 10 container Docker, FastAPI REST API, MQTT/OPC UA integration, dan dashboard live dengan Plotly.
 
 
 DESKRIPSI
 
-Sistem ini membantu tim Quality Control (QC) menganalisis data produksi secara otomatis. Saat ini, sistem dapat diakses melalui UI interaktif (Streamlit) di mana AI Agent akan:
+Sistem ini membantu tim Quality Control (QC) menganalisis data produksi secara otomatis. Dapat diakses melalui UI interaktif (Streamlit) di mana AI Agent akan:
 
-1. Membaca data batch produksi dari PostgreSQL
-2. Memproses bahasa natural dari user (Natural Language Processing)
-3. Memanggil tools (fungsi Python) untuk mengambil data spesifik (Batch, KPI, Reject)
-4. Memvalidasi parameter dan memfilter akses berdasarkan Role (Operator/Manager/Admin)
-5. Meminta konfirmasi (HITL) sebelum mengeksekusi tindakan berbahaya
-6. Menghasilkan laporan dan analisis
+- Membaca data batch produksi dari PostgreSQL
+- Memproses bahasa natural dari user (Natural Language Processing)
+- Memanggil tools (fungsi Python) untuk mengambil data spesifik (Batch, KPI, Reject)
+- Memvalidasi parameter dan memfilter akses berdasarkan Role (Operator/Manager/Admin)
+- Meminta konfirmasi (HITL) sebelum mengeksekusi tindakan berbahaya
+- Menghasilkan laporan dan analisis
 
 
 FITUR UTAMA
 
-1. Agentic AI (Tool Calling): AI tidak hanya menjawab, tapi bisa mengeksekusi query ke database secara mandiri via tool.
-2. Dockerized Architecture: Seluruh sistem (App & DB) berjalan di dalam container menggunakan Docker Compose.
-3. Human-in-the-Loop (HITL): Pengaman ganda untuk mencegah AI menghapus data tanpa izin (butuh konfirmasi Ya/Tidak).
-4. Dynamic Tool Allowlist: Pembatasan akses level kode (RBAC) berdasarkan role user.
-5. Data Persistence: Menggunakan Docker Volumes agar data PostgreSQL aman saat container di-restart.
-6. Analisis 100 batch produksi secara otomatis.
-7. Decision layer deterministik: CRITICAL / WARNING / GOOD.
-8. 29 unit test - lulus semua.
-9. Cost tracking: estimasi biaya per panggilan AI.
-10. Structured logging (JSON) dengan rotasi file.
+- Agentic AI (Tool Calling), AI tidak hanya menjawab tapi bisa mengeksekusi query ke database secara mandiri via tool
+- Dockerized Architecture, seluruh sistem berjalan dalam container menggunakan Docker Compose (10 container)
+- Human-in-the-Loop (HITL), pengaman ganda untuk mencegah AI menghapus data tanpa izin
+- Dynamic Tool Allowlist, pembatasan akses level kode (RBAC) berdasarkan role user
+- Data Persistence, Docker Volumes agar data PostgreSQL aman saat container restart
+- Analisis 100 batch produksi secara otomatis
+- Decision layer deterministik, CRITICAL / WARNING / GOOD
+- 29 unit test, lulus semua
+- Cost tracking, estimasi biaya per panggilan AI
+- Structured logging (JSON) dengan rotasi file
+
+
+FITUR COMPUTER VISION
+
+- YOLO v2 Defect Detection, mAP 0.79, mendeteksi area cacat
+- Autoencoder Anomaly Detection, belajar dari data good only, deteksi anomali halus
+- Hybrid Detection, konsensus YOLO + Autoencoder (lebih akurat)
+- 3-Tier Classification, NORMAL / REVIEW / CACAT (threshold 0.01768 / 0.02968)
+- Object Tracking, track ID lintas frame, confidence scoring
+- Real-Time RTSP Streaming, MediaMTX + FFmpeg + OpenCV, processing 2 sampai 3 FPS
+- Live Dashboard (Plotly), chart FPS + detections, color coding per tier, summary card, pulsing LIVE badge
+
+
+FITUR INDUSTRIAL INTEGRATION
+
+- MQTT, Mosquitto broker + gateway worker
+- OPC UA, asyncua worker
+- Modbus, pymodbus worker
+- RTSP, MediaMTX server + FFmpeg stream publisher
+
+
+FITUR SECURITY
+
+- JWT Authentication, token-based auth (expiry, refresh)
+- RBAC, role-based access (admin / manager / operator)
+- HTTPS/TLS, Nginx reverse proxy
+- Rate Limiting, sliding window, 6 endpoint
+- Structured JSON Logging, dengan rotasi file
+- Least Privilege DB, user DB terbatas
+- Docker Secrets, kredensial tidak di-hardcode
 
 
 TEKNOLOGI
 
-1. Python 3.11 (Di dalam Docker)
-2. PostgreSQL (via Docker Image)
-3. Google Gemini API (SDK google-genai)
-4. Streamlit (UI Chat Interaktif)
-5. Docker & Docker Compose
-6. Pydantic, psycopg2, tenacity, matplotlib, fpdf2
+Backend dan AI:
+- Python 3.11
+- FastAPI + Uvicorn
+- Google Gemini API (SDK google-genai)
+- YOLO (Ultralytics), PyTorch, OpenCV
+- Autoencoder (PyTorch)
+- Plotly (charts), Streamlit (UI)
+
+Data:
+- PostgreSQL
+- Pydantic, psycopg2
+- Docker Volumes (persistence)
+
+Industrial:
+- MQTT (Mosquitto, paho-mqtt)
+- OPC UA (asyncua)
+- Modbus (pymodbus)
+- RTSP (MediaMTX, FFmpeg)
+
+Security:
+- JWT (PyJWT), bcrypt
+- Nginx (HTTPS/TLS)
+- Docker Secrets
+
+Infrastructure:
+- Docker dan Docker Compose (10 container)
+- Structured JSON logging
+- Rate limiting (sliding window)
 
 
 CARA MENJALANKAN
@@ -47,7 +99,7 @@ Prasyarat: Docker Desktop harus terinstal dan berjalan.
 git clone https://github.com/aafa-sys/manufacturing-quality-ai.git
 cd manufacturing-quality-ai
 
-2. Buat file .env di root folder (Pastikan file ini ada di .gitignore)
+2. Buat file .env di root folder (pastikan di .gitignore)
 DB_USER=postgres
 DB_PASSWORD=password_kamu
 DB_NAME=manufacturing_ai_system
@@ -56,40 +108,83 @@ GEMINI_API_KEY=API_KEY_KAMU
 3. Nyalakan sistem dengan Docker
 docker compose up -d
 
-4. Akses Web UI di browser: http://localhost:8501
+4. Akses Web UI
+http://localhost:8501
 
-5. (Opsional) Jika ingin menjalankan script Python murni di lokal (legacy):
+5. Opsional, script Python murni di lokal (legacy)
 python pipeline.py
 
 
 STRUKTUR FOLDER
 
-1. agent/ (Folder utama AI Agent)
-   - agent.py (Orkestrator utama LLM & Tool Calling)
-   - tools.py (Daftar fungsi yang bisa dipanggil AI)
-   - prompts.py (System Prompt / Guardrails)
+agent/
+  agent.py (orkestrator utama LLM dan Tool Calling)
+  tools.py (daftar fungsi yang bisa dipanggil AI)
+  prompts.py (system prompt dan guardrails)
 
-2. app.py (Web UI Streamlit)
-3. Dockerfile & docker-compose.yml (Konfigurasi Container)
-4. db.py, config.py, models.py (Konfigurasi & Model Database)
-5. main.py, pipeline.py, analisis.py (Script analisis legacy)
-6. test_*.py (Kumpulan Unit Test)
+app.py (Web UI Streamlit)
+api.py (FastAPI REST API)
+Dockerfile (konfigurasi container)
+docker-compose.yml (orkestrasi 10 container)
+
+db.py (konfigurasi database)
+config.py (konfigurasi aplikasi)
+models.py (model database)
+
+main.py (entry point)
+pipeline.py (script analisis legacy)
+analisis.py (script analisis legacy)
+
+test_*.py (kumpulan unit test, 29 test)
 
 
 ROADMAP
 
-- Sudah: Integrasi PostgreSQL + Gemini AI
-- Sudah: Decision layer (CRITICAL/WARNING/GOOD)
-- Sudah: PDF report QC & Structured logging
-- Sudah: Unit test (29 passed)
-- Sudah: AI Agent (Tool Calling, Memory, Guardrails)
-- Sudah: Docker Deployment (Docker Compose & Volumes)
-- Sudah: Web UI (Streamlit)
-- Belum: FastAPI (REST API murni)
-- Belum: MQTT / OPC UA integration (IoT)
-- Belum: Computer Vision untuk defect detection
+Sudah selesai:
+
+Data dan AI Agent:
+- Integrasi PostgreSQL + Gemini AI
+- AI Agent (Tool Calling, Memory, Guardrails)
+- Decision layer (CRITICAL/WARNING/GOOD)
+- PDF report QC dan Structured logging
+- 29 unit test lulus semua
+- Cost tracking
+
+Computer Vision:
+- YOLO v2 defect detection (mAP 0.79)
+- Autoencoder anomaly detection (3-tier)
+- Hybrid detection (YOLO + AE consensus)
+- Object tracking dan statistics
+- Real-time RTSP streaming
+
+Backend dan Deployment:
+- FastAPI REST API
+- Streamlit Web UI (5 tab)
+- Docker Compose, 10 container
+- Nginx HTTPS/TLS
+- Rate limiting + JWT + RBAC
+
+Industrial Integration:
+- MQTT (Mosquitto)
+- OPC UA (asyncua)
+- Modbus (pymodbus)
+- RTSP (MediaMTX + FFmpeg)
+
+Dashboard:
+- Plotly live charts (FPS dan detections)
+- Color coding per tier (hijau, kuning, merah)
+- Summary card (total frame, total cacat, distribusi tier)
+- Pulsing LIVE badge
+
+next:
+- Enterprise ERP/MES integration
+- Multi-camera streaming
+- GPU acceleration (real-time 15 sampai 30 FPS)
+- Model deployment pipeline (CI/CD)
 
 
 AUTHOR
 
-Tofa - admust08@gmail.com
+Ahmad Mustofa
+GitHub: https://github.com/aafa-sys
+Email: admust08@gmail.com
