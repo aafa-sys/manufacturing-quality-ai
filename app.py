@@ -349,226 +349,162 @@ else:
                         st.error(f"Error koneksi: {e}")
 
     
-        # ==========================================
-    # TAB 5: LIVE STREAM
-    # ==========================================
     with tab5:
-        st.subheader("Live Stream (Real-Time)")
-        st.write("Stream video secara real-time — YOLO + Autoencoder.")
+        st.subheader("Live Stream (Multi-Camera)")
+        st.write("Stream video dari banyak kamera — YOLO + Autoencoder.")
 
+        #  State — dict per kamera
         if "stream_running" not in st.session_state:
-            st.session_state["stream_running"] = False
+            st.session_state["stream_running"] = {}     # {cam_id: bool}
+        if "stream_histories" not in st.session_state:
+            st.session_state["stream_histories"] = {}   # {cam_id: {fps, detections, ...}}
 
         headers = {"Authorization": f"Bearer {st.session_state['token']}"}
 
-                #  Input RTSP URL — untuk pitching
-        video_source = st.text_input(
-            "Video Source (RTSP URL atau file)",
-            value="rtsp://mediamtx:8554/stream",
-            key="video_source_input",
-            help="File: test_defect.mp4 | RTSP: rtsp://user:pass@ip:554/stream"
-        )
+        #  Input — camera_id + video source
+        col_id, col_src = st.columns([1, 2])
+        with col_id:
+            camera_id = st.text_input("Camera ID", value="cam_1", key="camera_id_input")
+        with col_src:
+            video_source = st.text_input(
+                "Video Source (RTSP URL atau file)",
+                value="rtsp://mediamtx:8554/stream",
+                key="video_source_input",
+                help="File: test_defect.mp4 | RTSP: rtsp://user:pass@ip:554/stream"
+            )
 
         col_a, col_b = st.columns(2)
         with col_a:
-            if st.button("Start Stream", disabled=st.session_state["stream_running"]):
+            if st.button("Start Stream", key="btn_start"):
                 try:
-                    body = {"video_path": video_source}
+                    body = {"video_path": video_source, "camera_id": camera_id}
                     res = requests.post(
                         "http://api:8000/stream/start",
-                        json=body,
-                        headers=headers,
-                        timeout=30,
+                        json=body, headers=headers, timeout=30,
                     )
                     if res.status_code == 200:
-                        st.session_state["stream_running"] = True
-                        st.session_state["stream_history"] = {
-                            "fps": [],
-                            "detections": [],
-                            "timestamps": [],
-                            "anomaly_labels": [],
-    }
+                        st.session_state["stream_running"][camera_id] = True
+                        st.session_state["stream_histories"][camera_id] = {
+                            "fps": [], "detections": [],
+                            "timestamps": [], "anomaly_labels": [],
+                        }
                         st.rerun()
                     else:
                         st.error(f"Gagal start: {res.text}")
                 except Exception as e:
                     st.error(f"Error start stream: {e}")
+
         with col_b:
-            if st.button("Stop Stream", disabled=not st.session_state["stream_running"]):
+            if st.button("Stop Stream", key="btn_stop"):
                 try:
                     res = requests.post(
-                        "http://api:8000/stream/stop",
-                        headers=headers,
-                        timeout=30,
+                        f"http://api:8000/stream/stop?camera_id={camera_id}",
+                        headers=headers, timeout=30,
                     )
-                    st.session_state["stream_running"] = False
+                    st.session_state["stream_running"][camera_id] = False
                     st.rerun()
                 except Exception as e:
                     st.error(f"Error stop stream: {e}")
 
-                # Badge LIVE + timestamp
-        if st.session_state["stream_running"]:
-            from datetime import datetime
+        # Badge LIVE — kalau ada kamera jalan
+        any_running = any(st.session_state["stream_running"].values())
+        if any_running:
             st.markdown("---")
-            col_live, col_time = st.columns([1, 3])
             st.markdown(PULSING_CSS, unsafe_allow_html=True)
             st.markdown(
                 '<span class="live-badge">● LIVE — streaming</span>',
                 unsafe_allow_html=True
-)
-        if st.session_state["stream_running"]:
+            )
+
+        # Tabs per kamera — fragment loop semua
+        camera_ids = list(st.session_state["stream_histories"].keys())
+        if camera_ids:
+
             @st.fragment(run_every="1s")
-            def live_view():
+            def live_view_all():
                 from datetime import datetime
-                try:
-                    res = requests.get(
-                        "http://api:8000/stream/frame",
-                        headers={"Authorization": f"Bearer {st.session_state['token']}"},
-                        timeout=10,
-                    )
-                    if res.status_code != 200:
-                        st.warning(f"Stream error: {res.status_code}")
-                        return
-                    data = res.json()
+                TIER_COLORS = {
+                    "NORMAL": "#00CC96", "REVIEW": "#FFA15A",
+                    "CACAT": "#EF553B", "-": "#888888",
+                }
+                MAX_POINTS = 60
 
-                    #  Auto-reset kalau API tidak running
-                    if data.get("running") is False:
-                        st.session_state["stream_running"] = False
-                        
-                        st.rerun(scope="app")
-                        return
+                tabs = st.tabs([f"📹 {cid}" for cid in camera_ids])
 
-                    if data.get("status") != "ok":
-                        st.info("Menunggu frame dari worker...")
-                        return
+                for tab, cid in zip(tabs, camera_ids):
+                    with tab:
+                        if not st.session_state["stream_running"].get(cid, False):
+                            st.info(f"Camera {cid} — stopped")
+                            continue
+                        try:
+                            res = requests.get(
+                                f"http://api:8000/stream/frame?camera_id={cid}",
+                                headers={"Authorization": f"Bearer {st.session_state['token']}"},
+                                timeout=10,
+                            )
+                            if res.status_code != 200:
+                                st.warning(f"Stream error: {res.status_code}")
+                                continue
+                            data = res.json()
 
-                    #  Append history — max 60 titik
-                    hist = st.session_state.setdefault("stream_history", {
-                           "fps": [], "detections": [], "timestamps": [], "anomaly_labels": []
-                              })
-                    MAX_POINTS = 60
+                            if data.get("running") is False:
+                                st.session_state["stream_running"][cid] = False
+                                st.rerun(scope="app")
+                                continue
+                            if data.get("status") != "ok":
+                                st.info("Menunggu frame...")
+                                continue
 
-                    hist["fps"].append(data.get("fps", 0))
-                    hist["detections"].append(len(data.get("detections", [])))
-                    hist["timestamps"].append(data.get("timestamp", 0))
-                    anomaly_label = (data.get("anomaly") or {}).get("label", "-")
-                    hist["anomaly_labels"].append(anomaly_label)
+                            hist = st.session_state["stream_histories"].setdefault(cid, {
+                                "fps": [], "detections": [],
+                                "timestamps": [], "anomaly_labels": [],
+                            })
 
-                    #  Mapping tier → warna
-                    TIER_COLORS = {
-                    "NORMAL": "#00CC96",
-                    "REVIEW": "#FFA15A",
-                    "CACAT":  "#EF553B",
-                    "-":      "#888888",
-                     }
+                            hist["fps"].append(data.get("fps", 0))
+                            hist["detections"].append(len(data.get("detections", [])))
+                            hist["timestamps"].append(data.get("timestamp", 0))
+                            anomaly_label = (data.get("anomaly") or {}).get("label", "-")
+                            hist["anomaly_labels"].append(anomaly_label)
 
-                    for k in hist:
-                        if len(hist[k]) > MAX_POINTS:
-                           hist[k] = hist[k][-MAX_POINTS:]
+                            for k in hist:
+                                if len(hist[k]) > MAX_POINTS:
+                                    hist[k] = hist[k][-MAX_POINTS:]
 
-                    st.session_state["stream_history"] = hist
+                            st.session_state["stream_histories"][cid] = hist
 
-                    frame_bytes = base64.b64decode(data["frame_b64"])
-                    st.image(io.BytesIO(frame_bytes), use_container_width=True)
+                            frame_bytes = base64.b64decode(data["frame_b64"])
+                            st.image(io.BytesIO(frame_bytes), use_container_width=True)
 
-                    col1, col2, col3 = st.columns(3)
-                    col1.metric("Frame ke-", data["frame_count"])
-                    col2.metric("Objek Terdeteksi", len(data["detections"]))
-                    anomaly = data.get("anomaly", {})
-                    col3.metric("AE", anomaly.get("label", "-"))
+                            col1, col2, col3 = st.columns(3)
+                            col1.metric("Frame", data["frame_count"])
+                            col2.metric("Detections", len(data["detections"]))
+                            anomaly = data.get("anomaly", {})
+                            col3.metric("AE", anomaly.get("label", "-"))
 
+                            if len(hist["fps"]) >= 2:
+                                x_labels = [datetime.fromtimestamp(t).strftime("%H:%M:%S") for t in hist["timestamps"]]
 
-                                        #  Summary card — total & distribusi
-                    if len(hist["fps"]) >= 2:
-                        st.markdown("---")
-                        st.markdown("**📊 Ringkasan Sesi**")
+                                fig_fps = go.Figure()
+                                fig_fps.add_trace(go.Scatter(
+                                    x=x_labels, y=hist["fps"], mode="lines+markers",
+                                    line=dict(color="#00CC96", width=2),
+                                ))
+                                fig_fps.update_layout(title="FPS", height=200,
+                                                      margin=dict(l=20, r=20, t=40, b=30))
+                                st.plotly_chart(fig_fps, use_container_width=True)
 
-                        total_frames = len(hist["fps"])
-                        total_cacat = sum(hist["detections"])
-                        avg_cacat = total_cacat / total_frames if total_frames > 0 else 0
+                                point_colors = [TIER_COLORS.get(lbl, "#888888") for lbl in hist["anomaly_labels"]]
+                                fig_det = go.Figure()
+                                fig_det.add_trace(go.Scatter(
+                                    x=x_labels, y=hist["detections"], mode="lines+markers",
+                                    line=dict(color="#EF553B", width=2),
+                                    marker=dict(size=8, color=point_colors),
+                                ))
+                                fig_det.update_layout(title="Detections", height=200,
+                                                      margin=dict(l=20, r=20, t=40, b=30))
+                                st.plotly_chart(fig_det, use_container_width=True)
 
-                        # Hitung distribusi tier
-                        tier_counts = {"NORMAL": 0, "REVIEW": 0, "CACAT": 0, "-": 0}
-                        for lbl in hist["anomaly_labels"]:
-                            tier_counts[lbl] = tier_counts.get(lbl, 0) + 1
+                        except Exception as e:
+                            st.error(f"Error: {e}")
 
-                        c1, c2, c3 = st.columns(3)
-                        c1.metric("Total Frame Diproses", total_frames)
-                        c2.metric("Total Area Cacat", total_cacat)
-                        c3.metric("Rata-rata Cacat/Frame", f"{avg_cacat:.2f}")
-
-                        # Distribusi tier
-                        t1, t2, t3 = st.columns(3)
-                        t1.metric("🟢 NORMAL", tier_counts["NORMAL"])
-                        t2.metric("🟡 REVIEW", tier_counts["REVIEW"])
-                        t3.metric("🔴 CACAT", tier_counts["CACAT"])
-
-
-                    #  Chart FPS — Plotly
-                    if len(hist["fps"]) >= 2:
-                        
-                        x_labels = [datetime.fromtimestamp(t).strftime("%H:%M:%S") for t in hist["timestamps"]]
-    
-                        fig_fps = go.Figure()
-                        fig_fps.add_trace(go.Scatter(
-                            x=x_labels,
-                            y=hist["fps"],
-                            mode="lines+markers",
-                            name="FPS",
-                            line=dict(color="#00CC96", width=2),
-                            marker=dict(size=6),
-                            hovertemplate="<b>%{x}</b><br>FPS: %{y:.2f}<extra></extra>",
-                            ))
-                        fig_fps.update_layout(
-                        title="FPS Live (2–3 detik terakhir)",
-                        xaxis_title="Waktu",
-                        yaxis_title="FPS",
-                        height=250,
-                        margin=dict(l=20, r=20, t=40, b=40),
-                        hovermode="x unified",
-                         )
-                        st.plotly_chart(fig_fps, use_container_width=True)
-                    else:
-                        st.caption("Menunggu data FPS (min 2 titik)...")
-
-
-                    #  Chart Detections — Plotly
-                    if len(hist["detections"]) >= 2:
-                        
-                        x_labels = [datetime.fromtimestamp(t).strftime("%H:%M:%S") for t in hist["timestamps"]]
-
-                        fig_det = go.Figure()
-                        point_colors = [TIER_COLORS.get(lbl, "#888888") for lbl in hist["anomaly_labels"]]
-                        fig_det = go.Figure()
-                        fig_det.add_trace(go.Scatter(
-                            x=x_labels,
-                            y=hist["detections"],
-                            mode="lines+markers",
-                            name="Detections",
-                            line=dict(color="#EF553B", width=2, dash="dot"),
-                            marker=dict(
-                                size=10,
-                                color=point_colors,
-                                line=dict(width=1, color="white"),
-                                ),
-                            customdata=hist["anomaly_labels"],
-                            hovertemplate="<b>%{x}</b><br>Cacat: %{y}<br>Tier: %{customdata}<extra></extra>",
-                            ))
-                        fig_det.update_layout(
-                            title="Detections Live",
-                            xaxis_title="Waktu",
-                            yaxis_title="Jumlah Objek",
-                            height=250,
-                            margin=dict(l=20, r=20, t=40, b=40),
-                            hovermode="x unified",
-                        )
-                        st.plotly_chart(fig_det, use_container_width=True)
-                    else:
-                        st.caption("Menunggu data detections (min 2 titik)...")
-
-                    if data["detections"]:
-                        st.dataframe(data["detections"])
-                except Exception as e:
-                    st.error(f"Error live view: {e}")
-
-            live_view()
+            live_view_all()    
