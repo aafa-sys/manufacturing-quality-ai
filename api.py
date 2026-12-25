@@ -43,17 +43,26 @@ ANOMALY_IMG_SIZE = 128
 ANOMALY_THRESHOLD_NORMAL = 0.01768    #  = NORMAL
 ANOMALY_THRESHOLD_CACAT = 0.02968     # = CACAT
 
-#  Stream state — real-time video stream
-_stream_state = {
-    "frame": None,           # numpy array — frame terkini (sudah di-annotate)
-    "detections": [],        # list — detections di frame terkini
-    "running": False,        # bool — thread jalan atau tidak
-    "thread": None,          # Thread — handle background thread
-    "lock": Lock(),          # Lock — thread safety
-    "video_path": None,      # str — path video yang di-stream
-    "frame_count": 0,        # int — berapa frame diproses
-}
+#  multi stream - dict of dict, key = camera_id
 
+_stream_states: dict = {}
+
+def _get_camera_state(camera_id: str) -> dict:
+    if camera_id not in _stream_states:
+
+
+        _stream_states[camera_id] = {
+            "frame": None,           # numpy array — frame terkini (sudah di-annotate)
+            "detections": [],# list — detections di frame terkini
+            "anomaly": None,
+            "running": False,        # bool — thread jalan atau tidak
+            "t_start": None,
+            "thread": None,          # Thread — handle background thread
+            "lock": Lock(),          # Lock — thread safety
+            "video_path": None,      # str — path video yang di-stream
+            "frame_count": 0,        # int — berapa frame diproses
+        }
+    return _stream_states[camera_id]
 
 class Autoencoder(nn.Module):
     def __init__(self):
@@ -176,20 +185,7 @@ def check_rate_limit(key: str, limit: int, window: int = 60):
         )
 def save_image_secure(image_bytes: bytes, ext: str, endpoint: str, username: str, original_filename: str = "") -> str:
     """
-    Save gambar dengan UUID filename + insert ke image_store.
-
-    Pengganti save gambar fixed-path ('images/hasil_defect.jpg') yang
-    menyebabkan race condition + privacy leak antar user.
-
-    Args:
-        image_bytes: isi gambar (JPEG/PNG bytes)
-        ext: ekstensi dengan titik — misal '.jpg' atau '.png'
-        endpoint: nama endpoint — misal 'detect-defect'
-        username: siapa yang upload — untuk RBAC nanti
-        original_filename: nama asli file dari user (opsional, untuk log)
-
-    Returns:
-        image_id (str, format UUID) — untuk lookup + audit
+    Save gambar dengan UUID filename + insert ke image_store
     """
     image_id = str(uuid.uuid4())
     disk_name = f"{image_id}{ext}"
@@ -216,20 +212,19 @@ def save_image_secure(image_bytes: bytes, ext: str, endpoint: str, username: str
     logger.info(f"[IMAGE] saved {image_id} ({endpoint}, user={username})")
     return image_id
 
-def _stream_worker(video_path: str, yolo_model, username: str):
-    """
-     Background worker — baca video, proses YOLO + AE, update state.
-    Jalan di thread — loop sampai _stream_state["running"] = False.
-    """
+
+def _stream_worker(video_path: str, yolo_model, username: str, camera_id: str):
+    #baca video, proses yolo, + ae, update state
+    state = _stream_states[camera_id]
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
-        logger.error(f"[STREAM] Gagal buka video: {video_path}")
-        _stream_state["running"] = False
+        logger.error(f"[STREAM] Gagal buka video: {video_path} (cam={camera_id})")
+        state["running"] = False
         return
 
-    logger.info(f"[STREAM] Worker mulai — {video_path} (user={username})")
+    logger.info(f"[STREAM] Worker mulai — {video_path} (cam={camera_id}, user={username})")
 
-    while _stream_state["running"]:
+    while state["running"]:
         ret, frame = cap.read()
         if not ret:
             # Video habis — loop kembali ke awal
@@ -276,104 +271,142 @@ def _stream_worker(video_path: str, yolo_model, username: str):
                 })
 
         # Update state (dengan lock)
-        with _stream_state["lock"]:
-            _stream_state["frame"] = annotated
-            _stream_state["detections"] = detections
-            _stream_state["anomaly"] = {
-                "error": round(anomaly_error,5),
+        with state["lock"]:
+            state["frame"] = annotated
+            state["detections"] = detections
+            state["anomaly"] = {
+                "error": round(anomaly_error, 5),
                 "label": ae_label
             }
-            _stream_state["frame_count"] += 1
+            state["frame_count"] += 1
 
         time.sleep(0.3)  # simulasi ~3 FPS (YOLO + AE lambat)
 
     cap.release()
-    logger.info(f"[STREAM] Worker berhenti (user={username})")
-
+    logger.info(f"[STREAM] Worker berhenti (cam={camera_id}, user={username})")
 class StreamStartRequest(BaseModel):
     video_path: str = "test_defect.mp4"
+    camera_id: str = "cam_1"
+
 @app.post("/stream/start")
 async def stream_start(data: StreamStartRequest, payload: dict = Depends(verify_jwt)):
-    """[DAY 371] Mulai real-time stream dari video file atau RTSP."""
-    if _stream_state["running"]:
-        raise HTTPException(400, "Stream sudah jalan — stop dulu")
+    #Mulai real-time stream — multi-camera
+    state = _get_camera_state(data.camera_id)
 
-    # RTSP URL — skip file check
-    is_rtsp = data.video_path.startswith("rtsp://")
+    if state["running"]:
+        raise HTTPException(400, f"Stream {data.camera_id} sudah jalan — stop dulu")
+
     # RTSP URL — skip file check
     is_rtsp = data.video_path.startswith("rtsp://")
     if not is_rtsp and not os.path.exists(data.video_path):
         raise HTTPException(404, f"Video tidak ditemukan: {data.video_path}")
-   
 
     # Load YOLO model
     yolo_model = YOLO('models/model_pabrik.pt')
 
     # Set state — sebelum thread start
-    _stream_state["running"] = True
-    _stream_state["video_path"] = data.video_path
-    _stream_state["frame_count"] = 0
-    _stream_state["frame"] = None
-    _stream_state["detections"] = []
-    _stream_state["anomaly"] = None
-    _stream_state["t_start"] = time.time()   #untuk hitung FPS
+    state["running"] = True
+    state["video_path"] = data.video_path
+    state["frame_count"] = 0
+    state["frame"] = None
+    state["detections"] = []
+    state["anomaly"] = None
+    state["t_start"] = time.time()
 
     # Start thread
     thread = Thread(
         target=_stream_worker,
-        args=(data.video_path, yolo_model, payload['username']),
+        args=(data.video_path, yolo_model, payload['username'], data.camera_id),
         daemon=True,
     )
-    _stream_state["thread"] = thread
+    state["thread"] = thread
     thread.start()
 
-    logger.info(f"[STREAM] Started by {payload['username']} — {data.video_path}")
-    return {"status": "started", "video_path": data.video_path}
+    logger.info(f"[STREAM] Started by {payload['username']} — {data.video_path} (cam={data.camera_id})")
+    return {"status": "started", "video_path": data.video_path, "camera_id": data.camera_id}
 
 
 @app.get("/stream/frame")
-async def stream_frame(payload: dict = Depends(verify_jwt)):
-    """[DAY 371] Ambil frame terkini dari stream."""
-    with _stream_state["lock"]:
-        frame = _stream_state["frame"]
-        detections = _stream_state["detections"]
-        frame_count = _stream_state["frame_count"]  
+async def stream_frame(camera_id: str = "cam_1", payload: dict = Depends(verify_jwt)):
+    # Ambil frame terkini — multi-camera
+    state = _get_camera_state(camera_id)
+
+    with state["lock"]:
+        frame = state["frame"]
+        detections = state["detections"]
+        frame_count = state["frame_count"]
+
     if frame is None:
         return {
             "status": "waiting",
-            "message": "Frame belum tersedia — tunggu worker",
-            "running": _stream_state["running"],
+            "message": f"Frame {camera_id} belum tersedia — tunggu worker",
+            "camera_id": camera_id,
+            "running": state["running"],
             "fps": 0.0,
             "timestamp": time.time(),
         }
+
     _, buf = cv2.imencode('.jpg', frame)
     frame_b64 = base64.b64encode(buf.tobytes()).decode('utf-8')
-        
-    t_start = _stream_state.get("t_start") or time.time()
+
+    t_start = state.get("t_start") or time.time()
     elapsed = time.time() - t_start
     fps = round(frame_count / elapsed, 2) if elapsed > 0 else 0.0
 
     return {
         "status": "ok",
+        "camera_id": camera_id,
         "frame_b64": frame_b64,
         "detections": detections,
-        "anomaly": _stream_state.get("anomaly"),
+        "anomaly": state.get("anomaly"),
         "frame_count": frame_count,
         "fps": fps,
         "timestamp": time.time(),
-        "running": _stream_state["running"],
+        "running": state["running"],
     }
 
-
 @app.post("/stream/stop")
-async def stream_stop(payload: dict = Depends(verify_jwt)):
-    """[DAY 371] Stop real-time stream."""
-    if not _stream_state["running"]:
-        raise HTTPException(400, "Stream tidak jalan")
+async def stream_stop(camera_id: str = "cam_1", payload: dict = Depends(verify_jwt)):
+    # Stop real-time stream — multi-camera
+    state = _get_camera_state(camera_id)
 
-    _stream_state["running"] = False
-    logger.info(f"[STREAM] Stopped by {payload['username']}")
-    return {"status": "stopped"}
+    if not state["running"]:
+        raise HTTPException(400, f"Stream {camera_id} tidak jalan")
+
+    state["running"] = False
+    logger.info(f"[STREAM] Stopped by {payload['username']} (cam={camera_id})")
+    return {"status": "stopped", "camera_id": camera_id}
+
+@app.get("/stream/cameras")
+async def stream_cameras(payload: dict = Depends(verify_jwt)):
+    # List semua kamera + status
+    cameras = []
+    for cam_id, state in _stream_states.items():
+        with state["lock"]:
+            frame_count = state["frame_count"]
+            running = state["running"]
+            t_start = state.get("t_start")
+        
+        # Hitung FPS
+        if t_start and running:
+            elapsed = time.time() - t_start
+            fps = round(frame_count / elapsed, 2) if elapsed > 0 else 0.0
+        else:
+            fps = 0.0
+        
+        cameras.append({
+            "camera_id": cam_id,
+            "running": running,
+            "frame_count": frame_count,
+            "fps": fps,
+            "video_path": state.get("video_path"),
+        })
+    
+    return {
+        "cameras": cameras,
+        "total": len(cameras),
+        "running_count": sum(1 for c in cameras if c["running"]),
+    }
                 
 
 @app.get("/images/{image_id}")
@@ -422,9 +455,7 @@ async def get_image(image_id: str, payload: dict = Depends(verify_jwt)):
     # 5. Return file
     logger.info(f"[IMAGE] {payload['username']} ({role}) akses {image_id}")
     return FileResponse(path, media_type="image/jpeg", filename=filename)
-# ============================================================
 # MODEL — didefinisikan di sini, SEBELUM dipakai di endpoint
-# ============================================================
 
 class LoginRequest(BaseModel):
     username: str
@@ -457,16 +488,16 @@ class AgentRequest(BaseModel):
     role: str = "operator"  # deprecated — role sekarang diambil dari JWT
 
 
-# ============================================================
+
 # ENDPOINT
-# ============================================================
+
 
 @app.get("/")
 async def root():
     return {"message": "Hello World"}
 
 
-# [DAY 343] WAJIB: readiness probe yang dipakai healthcheck docker-compose.
+#readiness probe yang dipakai healthcheck docker-compose.
 # Tanpa auth (probe internal container).
 @app.get("/health")
 def health():
@@ -487,7 +518,7 @@ def health():
 
 @app.post("/login")
 async def login(data: LoginRequest, request: Request):
-    # [DAY 366] sliding window: 5/menit per IP
+    #  sliding window: 5/menit per IP
     client_ip = request.client.host
     check_rate_limit(f"ip:{client_ip}", limit=5, window=60)
 
@@ -902,7 +933,7 @@ async def detect_defect(file: UploadFile = File(...), payload: dict = Depends(ve
         else:
             kesimpulan = " PRODUK BAGUS. Tidak ada anomali."
 
-                # 6.Simpan gambar dengan UUID — anti race condition + privacy leak
+        
                 #  Simpan gambar dengan UUID — anti race condition + privacy leak
         annotated_img = results[0].plot()          # numpy array (BGR)
         _, buf = cv2.imencode('.jpg', annotated_img)
@@ -1043,7 +1074,7 @@ async def detect_hybrid(file: UploadFile = File(...), payload: dict = Depends(ve
 
         logger.info(f"[HYBRID] User {payload['username']} — yolo={yolo_count}, anomaly_error={anomaly_error:.5f}, status={status}")
 
-               # [DAY 367] Simpan gambar bounding box sendiri — fix bug hardcoded
+               #  Simpan gambar bounding box sendiri — fix bug hardcoded
         image_id = None
         if yolo_says_defect:
             annotated_img = yolo_results[0].plot()   # numpy array (BGR)
@@ -1080,7 +1111,7 @@ async def detect_video(file: UploadFile = File(...), payload: dict = Depends(ver
     """
     Upload video -> ekstrak frame (setiap 1 detik) -> hybrid detection per frame -> summary.
     """
-    # [DAY 366] 3/menit per user — video paling mahal
+    #  3/menit per user — video paling mahal
     check_rate_limit(f"user:{payload['username']}", limit=3, window=60)
 
     temp_path = None
