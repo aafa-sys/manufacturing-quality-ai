@@ -491,7 +491,7 @@ else:
                                 ))
                                 fig_fps.update_layout(title="FPS", height=200,
                                                       margin=dict(l=20, r=20, t=40, b=30))
-                                st.plotly_chart(fig_fps, use_container_width=True)
+                                st.plotly_chart(fig_fps, use_container_width=True, key=f"fps_{cid}")
 
                                 point_colors = [TIER_COLORS.get(lbl, "#888888") for lbl in hist["anomaly_labels"]]
                                 fig_det = go.Figure()
@@ -502,7 +502,34 @@ else:
                                 ))
                                 fig_det.update_layout(title="Detections", height=200,
                                                       margin=dict(l=20, r=20, t=40, b=30))
-                                st.plotly_chart(fig_det, use_container_width=True)
+                                st.plotly_chart(fig_det, use_container_width=True,key=f"det_{cid}")
+
+                                
+                            # Summary card — per kamera
+                            if len(hist["fps"]) >= 2:
+                                st.markdown("---")
+                                st.markdown("**📊 Ringkasan Sesi**")
+
+                                total_frames = len(hist["fps"])
+                                total_cacat = sum(hist["detections"])
+                                avg_cacat = total_cacat / total_frames if total_frames > 0 else 0
+
+                                tier_counts = {"NORMAL": 0, "REVIEW": 0, "CACAT": 0, "-": 0}
+                                for lbl in hist["anomaly_labels"]:
+                                    tier_counts[lbl] = tier_counts.get(lbl, 0) + 1
+
+                                c1, c2, c3 = st.columns(3)
+                                c1.metric("Total Frame Diproses", total_frames)
+                                c2.metric("Total Area Cacat", total_cacat)
+                                c3.metric("Rata-rata Cacat/Frame", f"{avg_cacat:.2f}")
+
+                                t1, t2, t3 = st.columns(3)
+                                t1.metric("🟢 NORMAL", tier_counts["NORMAL"])
+                                t2.metric("🟡 REVIEW", tier_counts["REVIEW"])
+                                t3.metric("🔴 CACAT", tier_counts["CACAT"])
+
+                        except Exception as e:
+                            st.error(f"Error: {e}")
 
                         except Exception as e:
                             st.error(f"Error: {e}")

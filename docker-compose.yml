@@ -133,6 +133,8 @@ services:
       - JWT_EXPIRE_HOURS=${JWT_EXPIRE_HOURS}
       - PYTHONUNBUFFERED=1
       - OPENCV_FFMPEG_CAPTURE_OPTIONS=rtsp_transport;tcp
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
 
     secrets:
       - db_password

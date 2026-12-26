@@ -5,7 +5,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
 from typing import Literal
 from datetime import datetime, timedelta, timezone
-
+import requests
 import os
 import time
 import uuid
@@ -46,6 +46,67 @@ ANOMALY_THRESHOLD_CACAT = 0.02968     # = CACAT
 #  multi stream - dict of dict, key = camera_id
 
 _stream_states: dict = {}
+
+#  Alert state — per kamera
+_alert_config = {
+    "enabled": False,           
+    "cooldown_seconds": 60,   
+    "telegram_bot_token": None,
+    "telegram_chat_id": None,  
+}
+_alert_last_sent = {} 
+
+
+# Kirim alert ke Telegram
+def kirim_alert_telegram(camera_id: str, detections: list, anomaly: dict):
+    
+    if not _alert_config["enabled"]:
+        return
+    
+    token = _alert_config["telegram_bot_token"] or os.getenv("TELEGRAM_BOT_TOKEN")
+    chat_id = _alert_config["telegram_chat_id"] or os.getenv("TELEGRAM_CHAT_ID")
+    
+    if not token or not chat_id:
+        logger.warning("[ALERT] Telegram config tidak ada — skip")
+        return
+    
+    import time as _time
+    now = _time.time()
+    last = _alert_last_sent.get(camera_id, 0)
+    if now - last < _alert_config["cooldown_seconds"]:
+        logger.info(f"[ALERT] Cooldown aktif — skip {camera_id}")
+        return
+    
+    # [FIX] Mark timestamp SEBELUM kirim — cegah spam walau error
+    _alert_last_sent[camera_id] = now
+    
+    n_detect = len(detections)
+    ae_label = anomaly.get("label", "-")
+    ae_error = anomaly.get("error", 0)
+    
+    # [FIX] Pakai HTML parse_mode — lebih forgiving dari Markdown
+    pesan = (
+        f"⚠️ <b>CACAT TERDETEKSI</b>\n"
+        f"📹 Camera: <code>{camera_id}</code>\n"
+        f"📊 Detections: {n_detect}\n"
+        f"🧠 AE: {ae_label} (error {ae_error:.5f})\n"
+        f"🕒 {_time.strftime('%Y-%m-%d %H:%M:%S')}"
+    )
+    
+    try:
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        res = requests.post(url, json={
+            "chat_id": chat_id,
+            "text": pesan,
+            "parse_mode": "HTML",
+        }, timeout=10)
+        
+        if res.status_code == 200:
+            logger.info(f"[ALERT] Sent to Telegram — {camera_id}")
+        else:
+            logger.error(f"[ALERT] Telegram error: {res.text}")
+    except Exception as e:
+        logger.error(f"[ALERT] Error kirim: {e}")
 
 def _get_camera_state(camera_id: str) -> dict:
     if camera_id not in _stream_states:
@@ -279,6 +340,10 @@ def _stream_worker(video_path: str, yolo_model, username: str, camera_id: str):
                 "label": ae_label
             }
             state["frame_count"] += 1
+        # Cek alert — kalau CACAT
+        if ae_label == "CACAT" and detections:
+            kirim_alert_telegram(camera_id, detections, state["anomaly"])
+            
 
         time.sleep(0.3)  # simulasi ~3 FPS (YOLO + AE lambat)
 
@@ -1307,3 +1372,40 @@ async def detect_video(file: UploadFile = File(...), payload: dict = Depends(ver
                 os.remove(temp_path)
             except Exception:
                 pass
+
+
+
+
+
+#  ALERT CONFIG ENDPOINTS
+class AlertConfig(BaseModel):
+    enabled: bool = False
+    cooldown_seconds: int = 60
+
+
+@app.post("/alert/config")
+async def set_alert_config(data: AlertConfig, payload: dict = Depends(require_roles("admin", "manager"))):
+    
+    _alert_config["enabled"] = data.enabled
+    _alert_config["cooldown_seconds"] = data.cooldown_seconds
+    logger.info(f"[ALERT] Config updated — enabled={data.enabled}, cooldown={data.cooldown_seconds}s")
+    return {
+        "status": "ok",
+        "config": {
+            "enabled": data.enabled,
+            "cooldown_seconds": data.cooldown_seconds,
+        },
+    }
+
+
+@app.get("/alert/config")
+async def get_alert_config(payload: dict = Depends(verify_jwt)):
+    """[DAY 377] Get alert config."""
+    telegram_configured = bool(
+        _alert_config["telegram_bot_token"] or os.getenv("TELEGRAM_BOT_TOKEN")
+    )
+    return {
+        "enabled": _alert_config["enabled"],
+        "cooldown_seconds": _alert_config["cooldown_seconds"],
+        "telegram_configured": telegram_configured,
+    }  
