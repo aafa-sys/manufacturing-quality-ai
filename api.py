@@ -56,6 +56,23 @@ _alert_config = {
 }
 _alert_last_sent = {} 
 
+def load_alert_config_from_db():
+
+    try:
+        conn = db.get_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT enabled, cooldown_seconds FROM alert_config WHERE id = 1")
+            row = cur.fetchone()
+            if row:
+                _alert_config["enabled"] = bool(row[0])
+                _alert_config["cooldown_seconds"] = int(row[1])
+                logger.info(f"[ALERT] Config loaded from DB — enabled={_alert_config['enabled']}, cooldown={_alert_config['cooldown_seconds']}s")
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"[ALERT] Gagal load config from DB: {e}")
+
 
 # Kirim alert ke Telegram
 def kirim_alert_telegram(camera_id: str, detections: list, anomaly: dict):
@@ -160,6 +177,13 @@ except Exception as e:
 
 app = FastAPI(title="Manufacturing AI API",root_path="/api")
 security = HTTPBearer()
+
+
+@app.on_event("startup")
+async def startup_load_alert_config():
+    """[DAY 379] Load alert config dari DB saat API start."""
+    load_alert_config_from_db()
+
 
 origins = [
     "http://localhost:3000",
@@ -1388,7 +1412,27 @@ async def set_alert_config(data: AlertConfig, payload: dict = Depends(require_ro
     
     _alert_config["enabled"] = data.enabled
     _alert_config["cooldown_seconds"] = data.cooldown_seconds
-    logger.info(f"[ALERT] Config updated — enabled={data.enabled}, cooldown={data.cooldown_seconds}s")
+
+    # Persist ke DB
+    try:
+        conn = db.get_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("""
+                INSERT INTO alert_config (id, enabled, cooldown_seconds, updated_at)
+                VALUES (1, %s, %s, CURRENT_TIMESTAMP)
+                ON CONFLICT (id) DO UPDATE
+                SET enabled = EXCLUDED.enabled,
+                    cooldown_seconds = EXCLUDED.cooldown_seconds,
+                    updated_at = CURRENT_TIMESTAMP
+            """, (data.enabled, data.cooldown_seconds))
+            conn.commit()
+            logger.info(f"[ALERT] Config persisted to DB — enabled={data.enabled}, cooldown={data.cooldown_seconds}s")
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.error(f"[ALERT] Gagal persist config to DB: {e}")
+
     return {
         "status": "ok",
         "config": {
@@ -1398,14 +1442,35 @@ async def set_alert_config(data: AlertConfig, payload: dict = Depends(require_ro
     }
 
 
+
+
 @app.get("/alert/config")
 async def get_alert_config(payload: dict = Depends(verify_jwt)):
-    """[DAY 377] Get alert config."""
+
+    enabled = _alert_config["enabled"]
+    cooldown = _alert_config["cooldown_seconds"]
+
+    try:
+        conn = db.get_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT enabled, cooldown_seconds FROM alert_config WHERE id = 1")
+            row = cur.fetchone()
+            if row:
+                enabled = bool(row[0])
+                cooldown = int(row[1])
+                _alert_config["enabled"] = enabled
+                _alert_config["cooldown_seconds"] = cooldown
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"[ALERT] Gagal read config from DB: {e}")
+
     telegram_configured = bool(
         _alert_config["telegram_bot_token"] or os.getenv("TELEGRAM_BOT_TOKEN")
     )
     return {
-        "enabled": _alert_config["enabled"],
-        "cooldown_seconds": _alert_config["cooldown_seconds"],
+        "enabled": enabled,
+        "cooldown_seconds": cooldown,
         "telegram_configured": telegram_configured,
-    }  
+    }
