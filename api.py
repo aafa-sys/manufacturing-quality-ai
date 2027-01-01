@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import requests
 import os
 import time
+import redis
 import uuid
 import logging
 import cv2
@@ -24,6 +25,7 @@ import torch
 import torch.nn as nn
 from threading import Thread, Lock
 import base64
+import json
 
 import db
 import analisis
@@ -46,6 +48,11 @@ ANOMALY_THRESHOLD_CACAT = 0.02968     # = CACAT
 #  multi stream - dict of dict, key = camera_id
 
 _stream_states: dict = {}
+
+# Redis client — shared state
+REDIS_HOST = os.getenv("REDIS_HOST", "redis")
+REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
+redis_client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=False)
 
 #  Alert state — per kamera
 _alert_config = {
@@ -94,14 +101,14 @@ def kirim_alert_telegram(camera_id: str, detections: list, anomaly: dict):
         logger.info(f"[ALERT] Cooldown aktif — skip {camera_id}")
         return
     
-    # [FIX] Mark timestamp SEBELUM kirim — cegah spam walau error
+    #  Mark timestamp SEBELUM kirim — cegah spam walau error
     _alert_last_sent[camera_id] = now
     
     n_detect = len(detections)
     ae_label = anomaly.get("label", "-")
     ae_error = anomaly.get("error", 0)
     
-    # [FIX] Pakai HTML parse_mode — lebih forgiving dari Markdown
+    #  Pakai HTML parse_mode — lebih forgiving dari Markdown
     pesan = (
         f"⚠️ <b>CACAT TERDETEKSI</b>\n"
         f"📹 Camera: <code>{camera_id}</code>\n"
@@ -251,13 +258,7 @@ def require_roles(*roles):
     return _checker
 
 def check_rate_limit(key: str, limit: int, window: int = 60):
-    """
-     Cek rate limit — raise 429 + header Retry-After kalau terlampaui.
 
-    Key format:
-    - "ip:<ip>"         → endpoint anonim (/login, /analyze)
-    - "user:<username>" → endpoint JWT
-    """
     ok, retry_after = rate_limiter.is_allowed(key, limit=limit, window=window)
     if not ok:
         logger.warning(
@@ -269,9 +270,7 @@ def check_rate_limit(key: str, limit: int, window: int = 60):
             headers={"Retry-After": str(retry_after)},
         )
 def save_image_secure(image_bytes: bytes, ext: str, endpoint: str, username: str, original_filename: str = "") -> str:
-    """
-    Save gambar dengan UUID filename + insert ke image_store
-    """
+    
     image_id = str(uuid.uuid4())
     disk_name = f"{image_id}{ext}"
     path = f"images/{disk_name}"
@@ -360,10 +359,24 @@ def _stream_worker(video_path: str, yolo_model, username: str, camera_id: str):
             state["frame"] = annotated
             state["detections"] = detections
             state["anomaly"] = {
-                "error": round(anomaly_error, 5),
+                "error": round(anomaly_error,5),
                 "label": ae_label
             }
             state["frame_count"] += 1
+            frame_count_now = state["frame_count"]
+
+        # Write to Redis — shared state untuk API
+        _, _buf = cv2.imencode('.jpg', annotated)
+        pipe = redis_client.pipeline()
+        pipe.set(f"cam:{camera_id}:frame", _buf.tobytes())
+        pipe.set(f"cam:{camera_id}:detections", json.dumps(detections))
+        pipe.set(f"cam:{camera_id}:anomaly", json.dumps({
+            "error": round(anomaly_error, 5),
+            "label": ae_label
+        }))
+        pipe.set(f"cam:{camera_id}:frame_count", frame_count_now)
+        pipe.set(f"cam:{camera_id}:running", 1) 
+        pipe.execute()
         # Cek alert — kalau CACAT
         if ae_label == "CACAT" and detections:
             kirim_alert_telegram(camera_id, detections, state["anomaly"])
@@ -379,66 +392,68 @@ class StreamStartRequest(BaseModel):
 
 @app.post("/stream/start")
 async def stream_start(data: StreamStartRequest, payload: dict = Depends(verify_jwt)):
-    #Mulai real-time stream — multi-camera
-    state = _get_camera_state(data.camera_id)
+    
+    camera_id = data.camera_id
 
-    if state["running"]:
-        raise HTTPException(400, f"Stream {data.camera_id} sudah jalan — stop dulu")
+    # Cek sudah jalan atau belum — dari Redis
+    running_raw = redis_client.get(f"cam:{camera_id}:running")
+    if running_raw and int(running_raw) == 1:
+        raise HTTPException(400, f"Stream {camera_id} sudah jalan — stop dulu")
 
-    # RTSP URL — skip file check
+    # Validasi video path
     is_rtsp = data.video_path.startswith("rtsp://")
     if not is_rtsp and not os.path.exists(data.video_path):
         raise HTTPException(404, f"Video tidak ditemukan: {data.video_path}")
 
-    # Load YOLO model
-    yolo_model = YOLO('models/model_pabrik.pt')
+    # Publish command ke worker — worker yang start thread
+    command = {
+        "action": "start",
+        "camera_id": camera_id,
+        "video_path": data.video_path,
+    }
+    redis_client.publish("worker:commands", json.dumps(command))
 
-    # Set state — sebelum thread start
-    state["running"] = True
-    state["video_path"] = data.video_path
-    state["frame_count"] = 0
-    state["frame"] = None
-    state["detections"] = []
-    state["anomaly"] = None
-    state["t_start"] = time.time()
-
-    # Start thread
-    thread = Thread(
-        target=_stream_worker,
-        args=(data.video_path, yolo_model, payload['username'], data.camera_id),
-        daemon=True,
-    )
-    state["thread"] = thread
-    thread.start()
-
-    logger.info(f"[STREAM] Started by {payload['username']} — {data.video_path} (cam={data.camera_id})")
-    return {"status": "started", "video_path": data.video_path, "camera_id": data.camera_id}
+    logger.info(f"[STREAM] Start command published by {payload['username']} — {data.video_path} (cam={camera_id})")
+    return {"status": "started", "video_path": data.video_path, "camera_id": camera_id}
 
 
 @app.get("/stream/frame")
 async def stream_frame(camera_id: str = "cam_1", payload: dict = Depends(verify_jwt)):
-    # Ambil frame terkini — multi-camera
-    state = _get_camera_state(camera_id)
+    
+    # Baca frame dari Redis
+    frame_bytes = redis_client.get(f"cam:{camera_id}:frame")
 
-    with state["lock"]:
-        frame = state["frame"]
-        detections = state["detections"]
-        frame_count = state["frame_count"]
-
-    if frame is None:
+    if frame_bytes is None:
+        running_raw = redis_client.get(f"cam:{camera_id}:running")
+        running = bool(int(running_raw)) if running_raw else False
         return {
             "status": "waiting",
             "message": f"Frame {camera_id} belum tersedia — tunggu worker",
             "camera_id": camera_id,
-            "running": state["running"],
+            "running": running,
             "fps": 0.0,
             "timestamp": time.time(),
         }
 
-    _, buf = cv2.imencode('.jpg', frame)
-    frame_b64 = base64.b64encode(buf.tobytes()).decode('utf-8')
+    # Baca field lain dari Redis
+    detections_raw = redis_client.get(f"cam:{camera_id}:detections")
+    detections = json.loads(detections_raw) if detections_raw else []
 
-    t_start = state.get("t_start") or time.time()
+    anomaly_raw = redis_client.get(f"cam:{camera_id}:anomaly")
+    anomaly = json.loads(anomaly_raw) if anomaly_raw else None
+
+    frame_count_raw = redis_client.get(f"cam:{camera_id}:frame_count")
+    frame_count = int(frame_count_raw) if frame_count_raw else 0
+
+    running_raw = redis_client.get(f"cam:{camera_id}:running")
+    running = bool(int(running_raw)) if running_raw else False
+
+    # Frame sudah bytes JPEG — tidak perlu imencode lagi
+    frame_b64 = base64.b64encode(frame_bytes).decode('utf-8')
+
+        # FPS — t_start dari Redis
+    t_start_raw = redis_client.get(f"cam:{camera_id}:t_start")
+    t_start = float(t_start_raw) if t_start_raw else time.time()
     elapsed = time.time() - t_start
     fps = round(frame_count / elapsed, 2) if elapsed > 0 else 0.0
 
@@ -447,50 +462,65 @@ async def stream_frame(camera_id: str = "cam_1", payload: dict = Depends(verify_
         "camera_id": camera_id,
         "frame_b64": frame_b64,
         "detections": detections,
-        "anomaly": state.get("anomaly"),
+        "anomaly": anomaly,
         "frame_count": frame_count,
         "fps": fps,
         "timestamp": time.time(),
-        "running": state["running"],
+        "running": running,
     }
-
 @app.post("/stream/stop")
 async def stream_stop(camera_id: str = "cam_1", payload: dict = Depends(verify_jwt)):
-    # Stop real-time stream — multi-camera
-    state = _get_camera_state(camera_id)
-
-    if not state["running"]:
+    
+    running_raw = redis_client.get(f"cam:{camera_id}:running")
+    if not running_raw or int(running_raw) != 1:
         raise HTTPException(400, f"Stream {camera_id} tidak jalan")
 
-    state["running"] = False
-    logger.info(f"[STREAM] Stopped by {payload['username']} (cam={camera_id})")
+    command = {
+        "action": "stop",
+        "camera_id": camera_id,
+    }
+    redis_client.publish("worker:commands", json.dumps(command))
+
+    logger.info(f"[STREAM] Stop command published by {payload['username']} (cam={camera_id})")
     return {"status": "stopped", "camera_id": camera_id}
 
 @app.get("/stream/cameras")
 async def stream_cameras(payload: dict = Depends(verify_jwt)):
-    # List semua kamera + status
+    
     cameras = []
-    for cam_id, state in _stream_states.items():
-        with state["lock"]:
-            frame_count = state["frame_count"]
-            running = state["running"]
-            t_start = state.get("t_start")
-        
-        # Hitung FPS
+
+    # Scan semua key running — ekstrak camera_id
+    keys = redis_client.keys("cam:*:running")
+    camera_ids = set()
+    for key in keys:
+        key_str = key.decode() if isinstance(key, bytes) else key
+        parts = key_str.split(":")
+        if len(parts) == 3:
+            camera_ids.add(parts[1])
+
+    for cam_id in camera_ids:
+        running_raw = redis_client.get(f"cam:{cam_id}:running")
+        running = bool(int(running_raw)) if running_raw else False
+
+        frame_count_raw = redis_client.get(f"cam:{cam_id}:frame_count")
+        frame_count = int(frame_count_raw) if frame_count_raw else 0
+
+        t_start_raw = redis_client.get(f"cam:{cam_id}:t_start")
+        t_start = float(t_start_raw) if t_start_raw else None
+
         if t_start and running:
             elapsed = time.time() - t_start
             fps = round(frame_count / elapsed, 2) if elapsed > 0 else 0.0
         else:
             fps = 0.0
-        
+
         cameras.append({
             "camera_id": cam_id,
             "running": running,
             "frame_count": frame_count,
             "fps": fps,
-            "video_path": state.get("video_path"),
         })
-    
+
     return {
         "cameras": cameras,
         "total": len(cameras),
@@ -500,13 +530,7 @@ async def stream_cameras(payload: dict = Depends(verify_jwt)):
 
 @app.get("/images/{image_id}")
 async def get_image(image_id: str, payload: dict = Depends(verify_jwt)):
-    """
-     Ambil gambar via image_id — JWT + RBAC.
-
-    Aturan akses:
-    - admin, manager: bisa lihat semua gambar
-    - operator: hanya gambar yang dia upload sendiri
-    """
+    
     # 1. Validasi format UUID — sebelum query DB
     try:
         uuid.UUID(image_id)
@@ -1197,9 +1221,7 @@ async def detect_hybrid(file: UploadFile = File(...), payload: dict = Depends(ve
 
 @app.post("/detect-video")
 async def detect_video(file: UploadFile = File(...), payload: dict = Depends(verify_jwt)):
-    """
-    Upload video -> ekstrak frame (setiap 1 detik) -> hybrid detection per frame -> summary.
-    """
+
     #  3/menit per user — video paling mahal
     check_rate_limit(f"user:{payload['username']}", limit=3, window=60)
 
